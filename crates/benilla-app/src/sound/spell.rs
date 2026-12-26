@@ -16,8 +16,8 @@ use benilla_assets::WorldAssets;
 use benilla_world::schedule::WorldStage;
 
 use super::kit::{
-    kit_looping, play_kit_ext, stop_spell_loops, Follow, KitRef, PlayExtras, SoundCategory,
-    SoundKits, SpellLoop,
+    kit_looping, play_kit_ext, stop_spell_loops, ChannelFade, Follow, KitRef, PlayExtras,
+    SoundCategory, SoundKits, SpellLoop, AREA_FADE_IN_SECS, AREA_FADE_OUT_SECS,
 };
 use super::{AudioListener, SoundConfig, SoundOutput};
 
@@ -120,6 +120,28 @@ fn point_play(hold: Option<(Entity, u32, u32, LoopHold)>, looping: bool) -> Play
     }
 }
 
+/// Whether a kit's sound loops while `hold` lasts: by the kit's flag, a DynamicObject's always.
+fn loops_while_held(hold: LoopHold, kit_loops: bool) -> bool {
+    hold == LoopHold::Area || kit_loops
+}
+
+/// What `hold` adds to a kit's play at a unit: a DynamicObject's loops whatever the kit's flag, fades
+/// in and stays where it starts (`0x70505f`-`0x7050c3`).
+fn held_play(hold: Option<LoopHold>) -> PlayExtras {
+    if hold != Some(LoopHold::Area) {
+        return PlayExtras::default();
+    }
+    PlayExtras {
+        force_loop: true,
+        follow: Follow::Stay,
+        fade: Some(ChannelFade::from_silence(
+            AREA_FADE_IN_SECS,
+            AREA_FADE_OUT_SECS,
+        )),
+        ..default()
+    }
+}
+
 /// Ring and stop this frame's kit sounds.
 #[allow(clippy::too_many_arguments)] // the router's full sound state
 fn route_kit_events(
@@ -148,13 +170,13 @@ fn route_kit_events(
                 kit_id,
                 hold,
             } => {
-                let spell_loop =
-                    hold.filter(|_| kit_looping(kits, kit_sound))
-                        .map(|hold| SpellLoop {
-                            spell_id,
-                            kit_id,
-                            hold,
-                        });
+                let spell_loop = hold
+                    .filter(|&hold| loops_while_held(hold, kit_looping(kits, kit_sound)))
+                    .map(|hold| SpellLoop {
+                        spell_id,
+                        kit_id,
+                        hold,
+                    });
                 if played_now.contains(&(entity, kit_sound, spell_loop)) {
                     continue;
                 }
@@ -180,7 +202,7 @@ fn route_kit_events(
                         once: !looping,
                         own,
                         spell_loop,
-                        ..default()
+                        ..held_play(hold)
                     },
                 ) {
                     warn!("spell kit sound {kit_sound}: {e:#}");
@@ -272,9 +294,9 @@ impl LoopRig {
                 ..
             } = msg
             {
-                let fade = super::kit::ChannelFade::from_silence(1.0, 1.0);
+                let fade = ChannelFade::from_silence(1.0, 1.0);
                 let mut c = super::kit::silent_loop(&mut self.device, kit_sound, entity, 0, fade);
-                (c.effect, c.fade) = (None, None);
+                (c.effect, c.fade) = (None, held_play(Some(hold)).fade);
                 c.spell_loop = Some(SpellLoop {
                     spell_id,
                     kit_id,
@@ -341,6 +363,40 @@ mod tests {
         );
         let plain = point_play(held, false);
         assert!(plain.once && plain.source.is_none() && plain.spell_loop.is_none());
+    }
+
+    /// A DynamicObject's sound loops whatever its kit's flag, which Blizzard's and Rain of Fire's
+    /// lack, fades over 2 s in and 3 s out and stays in place (`0x70505f`-`0x7050c3`). Any other
+    /// effect's loops by the flag, whole and with its unit.
+    #[test]
+    fn an_areas_sound_loops_fades_and_stays_in_place() {
+        const BLIZZARD: u32 = 7;
+        const RAIN_OF_FIRE: u32 = 3181;
+        let area = held_play(Some(LoopHold::Area));
+        assert!(area.force_loop);
+        assert_eq!(area.follow, Follow::Stay);
+        assert_eq!(area.fade, Some(ChannelFade::from_silence(2.0, 3.0)));
+        for hold in [
+            None,
+            Some(LoopHold::State),
+            Some(LoopHold::Precast),
+            Some(LoopHold::Targeting(0)),
+        ] {
+            let other = held_play(hold);
+            assert!(!other.force_loop, "{hold:?}");
+            assert_eq!(other.follow, Follow::default(), "{hold:?}");
+            assert_eq!(other.fade, None, "{hold:?}");
+        }
+        let data = benilla_formats::wow_data_or_skip!();
+        let mut chain = benilla_formats::open_chain(&data).unwrap();
+        let kits = SoundKits::new(benilla_formats::load_sound_kit_catalog(&mut chain).unwrap());
+        for kit in [BLIZZARD, RAIN_OF_FIRE] {
+            let flagged = kit_looping(&kits, kit);
+            assert!(!flagged, "{kit}");
+            assert!(loops_while_held(LoopHold::Area, flagged));
+            assert!(!loops_while_held(LoopHold::State, flagged));
+        }
+        assert!(loops_while_held(LoopHold::State, kit_looping(&kits, HUM)));
     }
 
     const HUM: u32 = 3012;
