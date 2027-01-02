@@ -42,6 +42,7 @@ The camera, targeting, movement and key bindings.
 | A frame whose search for ground fails (`crates/benilla-app/src/net/motion/body.rs`) | moves the body with no collision (`0x75d3c0`) | holds the body where it was |
 | Moves the server makes for our own character (`crates/benilla-app/src/player/wire_in.rs`) | wait in the queue other units' moves use | act as they arrive |
 | The wait for the ground after an arrival (`crates/benilla-app/src/player/state.rs`) | does not exist | holds the character, its knockbacks and its time until the ground is there |
+| The wait for the model of a transport the character arrives on (`crates/benilla-app/src/player/world_focus.rs`) | is part of the wait for every file, with no limit (`0x7bda23`) | ends 6 s after the ground is in, or when the model fails to load |
 | The turn a unit in a talk makes on a deck (`crates/benilla-app/src/net/motion/facing.rs`) | reads a world bearing as the deck's (`0x7567ec`) | takes the deck's own turn off it |
 
 ## Key bindings

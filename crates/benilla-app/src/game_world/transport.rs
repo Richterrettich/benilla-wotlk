@@ -246,7 +246,7 @@ impl TransportHull {
     }
 }
 
-/// Stamp [`TransportHull`] on each armed transport whose visual has landed.
+/// Stamp [`TransportHull`] on each transport or game object whose visual has landed.
 #[allow(clippy::type_complexity)] // one visit-once filter
 fn stamp_transport_hulls(
     mut commands: Commands,
@@ -256,7 +256,12 @@ fn stamp_transport_hulls(
     pending: Query<
         (Entity, &benilla_session::net::NetEntity),
         (
-            With<Transport>,
+            // Every game object besides: one flagged a transport with no path to tick has a deck
+            // to leave too.
+            Or<(
+                With<Transport>,
+                With<crate::game_world::facet_objects::WirePosition>,
+            )>,
             With<crate::units::entities::VisualAttached>,
             Without<TransportHull>,
         ),
@@ -1504,6 +1509,31 @@ mod tests {
             drive: Drive::Taxi(Arc::new(tt), None),
             was_moving: false,
         }
+    }
+
+    /// A game object flagged a transport with no path to tick still gets its hull, or no rider
+    /// could leave it.
+    #[test]
+    fn an_unticked_game_object_gets_its_hull_too() {
+        let mut app = App::new();
+        app.insert_resource(crate::units::entities::GameObjects::of(Default::default()))
+            .init_resource::<Assets<benilla_assets::WmoModel>>()
+            .init_resource::<Assets<benilla_assets::M2Model>>()
+            .add_systems(Update, stamp_transport_hulls);
+        let object = app
+            .world_mut()
+            .spawn((
+                benilla_session::net::NetEntity {
+                    kind: benilla_protocol::EntityKind::GameObject,
+                    display_id: None,
+                    scale: 1.0,
+                },
+                crate::game_world::facet_objects::WirePosition::next([0.0; 3], 0.0),
+                crate::units::entities::VisualAttached,
+            ))
+            .id();
+        app.update();
+        assert!(app.world().get::<TransportHull>(object).is_some());
     }
 
     /// A ship under a unit that stands still: the floor it gives the unit leaves in the frame the
