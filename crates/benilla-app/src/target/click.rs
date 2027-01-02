@@ -3571,6 +3571,240 @@ mod tests {
         }
     }
 
+    /// What the service check's tests vary on the vendor and on us.
+    #[derive(Clone, Default)]
+    struct Service {
+        npc_flags: u32,
+        type_flags: u32,
+        unit: Vec<(u16, u32)>,
+        me: Vec<(u16, u32)>,
+        attacking: bool,
+        dead: bool,
+        in_group: bool,
+        /// Templates of no group, neutral to each other.
+        neutral: bool,
+        /// The `Vehicle.dbc` id the unit carries; only 7 has a record.
+        vehicle: Option<u32>,
+    }
+
+    /// The cursor over `case`'s vendor, and the legs its right-click runs.
+    fn serve(case: Service) -> (cursor_mode::CursorKind, Vec<&'static str>) {
+        use benilla_protocol::field::{FIELD_OBJECT_ENTRY, FIELD_UNIT_NPC_FLAGS};
+        let (mut world, unit, rx) = seat_world(Target::Vendor, Ride::Foot);
+        let me = me_of(&mut world);
+        let mut mine = vec![(F_HEALTH, 100), (F_MAXHEALTH, 100)];
+        mine.extend(case.me);
+        world.entity_mut(me).insert(store(&mine));
+        let npc_flags = if case.npc_flags == 0 {
+            cursor_mode::npc_flags::VENDOR
+        } else {
+            case.npc_flags
+        };
+        let mut theirs = vec![
+            (FIELD_OBJECT_ENTRY, 1),
+            (F_HEALTH, if case.dead { 0 } else { 100 }),
+            (F_MAXHEALTH, 100),
+            (FIELD_UNIT_NPC_FLAGS, npc_flags),
+        ];
+        theirs.extend(case.unit);
+        if case.neutral {
+            use benilla_formats::{FactionCatalog, FactionTemplate};
+            let template = |faction| FactionTemplate {
+                faction,
+                group_mask: 0,
+                friend_group_mask: 0,
+                enemy_group_mask: 0,
+                enemies: [0; 4],
+                friends: [0; 4],
+            };
+            world.insert_resource(crate::target::Factions::from_catalog(
+                FactionCatalog::from_rows(
+                    [(1, template(1)), (2, template(2))].into(),
+                    Default::default(),
+                ),
+            ));
+            mine.push((benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 1));
+            // Player-controlled, as we are, so neutral is attackable.
+            mine.push((F_FLAGS, 0x8));
+            world.entity_mut(me).insert(store(&mine));
+            theirs.push((benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 2));
+        }
+        world.entity_mut(unit).insert(store(&theirs));
+        if case.attacking {
+            world
+                .entity_mut(unit)
+                .insert(crate::units::creature_anim::Engaged(ME));
+        }
+        let mut names = crate::units::names::NameCache::default();
+        names.insert_creature(
+            1,
+            Some(crate::units::names::CreatureRecord {
+                type_flags: case.type_flags,
+                ..Default::default()
+            }),
+        );
+        world.insert_resource(names);
+        if case.in_group {
+            world.insert_resource(
+                crate::frames::party::GroupState {
+                    in_group: true,
+                    members: vec![benilla_protocol::messages::GroupMemberEntry {
+                        name: "Vendor".into(),
+                        guid: VENDOR,
+                        status: 1,
+                        flags: 0,
+                        roles: 0,
+                    }],
+                    ..Default::default()
+                }
+                .reseated(),
+            );
+        }
+        if let Some(id) = case.vehicle {
+            let mut catalog = benilla_formats::VehicleCatalog::default();
+            catalog.vehicles.insert(7, Default::default());
+            world.insert_resource(crate::units::vehicle::VehicleTables::of_catalog(catalog));
+            world
+                .entity_mut(unit)
+                .insert(crate::units::vehicle::Vehicle {
+                    id,
+                    raw_facing: 0.0,
+                });
+        }
+        let (pick, legs) = right_click_over(&mut world, unit, &rx);
+        (pick.cursor.kind, legs)
+    }
+
+    /// The vendor's cursor under `case`: the pouch, or the plain pointer.
+    fn serves(case: Service) -> bool {
+        match serve(case).0 {
+            cursor_mode::CursorKind::Pickup => true,
+            cursor_mode::CursorKind::Point => false,
+            other => panic!("neither the pouch nor the pointer: {other:?}"),
+        }
+    }
+
+    const F_FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS;
+    const F_FLAGS_2: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS_2;
+    const F_CHARMED_BY: u16 = benilla_protocol::field::FIELD_UNIT_CHARMEDBY;
+
+    /// `0x7296d4`-`0x729708`: flag `0x800` or an attack target (`0x71afb0`) takes the cursor,
+    /// unless the creature's type flags have `0x40000` or our own `FLAGS_2` `0x4000`.
+    #[test]
+    fn a_fighting_unit_shows_no_service_cursor() {
+        assert!(serves(Service::default()), "at peace");
+        let attacking = Service {
+            attacking: true,
+            ..Default::default()
+        };
+        let flagged = Service {
+            unit: vec![(F_FLAGS, 0x800)],
+            ..Default::default()
+        };
+        for fighting in [attacking, flagged] {
+            assert!(!serves(fighting.clone()));
+            assert!(serves(Service {
+                type_flags: 0x4_0000,
+                ..fighting.clone()
+            }));
+            assert!(serves(Service {
+                me: vec![(F_FLAGS_2, 0x4000)],
+                ..fighting
+            }));
+        }
+    }
+
+    /// The right-click asks the interact check alone (`0x7314d0`), so a vendor whose cursor the
+    /// fight takes is still talked to.
+    #[test]
+    fn a_click_on_a_fighting_vendor_still_talks() {
+        let (cursor, legs) = serve(Service {
+            attacking: true,
+            ..Default::default()
+        });
+        assert_eq!(cursor, cursor_mode::CursorKind::Point);
+        assert_eq!(legs, ["vendor"]);
+        // A neutral one is attackable, so its refused cursor falls to the sword (`0x4f7d82`).
+        let (cursor, legs) = serve(Service {
+            attacking: true,
+            neutral: true,
+            ..Default::default()
+        });
+        assert_eq!(cursor, cursor_mode::CursorKind::Attack);
+        assert_eq!(legs, ["vendor"]);
+    }
+
+    /// `0x7296b2`-`0x7296c8`: a charmed unit shows none, but a vehicle with a record does.
+    #[test]
+    fn a_charmed_unit_serves_only_as_a_vehicle() {
+        let charmed = Service {
+            unit: vec![(F_CHARMED_BY, 99)],
+            ..Default::default()
+        };
+        assert!(!serves(charmed.clone()));
+        for (id, served) in [(7, true), (8, false)] {
+            let case = Service {
+                vehicle: Some(id),
+                ..charmed.clone()
+            };
+            assert_eq!(serves(case), served, "vehicle {id}");
+        }
+    }
+
+    /// `0x729627`-`0x729648`: on a taxi, charmed or dead, no unit shows its service cursor.
+    #[test]
+    fn our_own_state_takes_every_service_cursor() {
+        for (label, me) in [
+            ("taxi", (F_FLAGS, crate::player::UNIT_FLAG_TAXI_FLIGHT)),
+            ("charmed", (F_CHARMED_BY, 99)),
+            ("dead", (F_HEALTH, 0)),
+        ] {
+            let case = Service {
+                me: vec![me],
+                ..Default::default()
+            };
+            assert!(!serves(case), "{label}");
+        }
+    }
+
+    /// `0x729699`-`0x7296b0`: a dead unit takes the ladder only with type flag `0x80`, ahead of the
+    /// dead unit's own legs.
+    #[test]
+    fn a_dead_unit_serves_only_with_the_interact_while_dead_flag() {
+        let gossip = Service {
+            npc_flags: cursor_mode::npc_flags::GOSSIP,
+            dead: true,
+            ..Default::default()
+        };
+        assert_eq!(serve(gossip.clone()).0, cursor_mode::CursorKind::Point);
+        let flagged = Service {
+            type_flags: 0x80,
+            ..gossip
+        };
+        assert_eq!(serve(flagged).0, cursor_mode::CursorKind::Speak);
+    }
+
+    /// `0x72970a`-`0x72971c`: a spellclick unit that `0x71c570` refuses loses its other services
+    /// too.
+    #[test]
+    fn a_refused_spellclick_takes_the_whole_service_cursor() {
+        use cursor_mode::npc_flags::{SPELLCLICK, VENDOR as VENDS};
+        for (flags2, in_group, served) in [
+            (0, false, true),
+            (0x1000, false, false),
+            (0x1000, true, true),
+            (0x2000, true, false),
+        ] {
+            let case = Service {
+                npc_flags: VENDS | SPELLCLICK,
+                unit: vec![(F_FLAGS_2, flags2)],
+                in_group,
+                ..Default::default()
+            };
+            assert_eq!(serves(case), served, "{flags2:#x} in group {in_group}");
+        }
+    }
+
     /// `0x6d7aa0` in the unit cursor (`0x4f7a50`) and right click (`0x731260`): a seat without
     /// `0x80000000` keeps the pointer plain and runs the attack leg alone; every other answer of
     /// the test, off a vehicle transport or not, leaves both as on foot.

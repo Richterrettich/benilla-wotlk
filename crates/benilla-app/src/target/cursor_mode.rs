@@ -220,6 +220,55 @@ pub(crate) mod npc_flags {
 pub(super) const UNIT_FLAG_SKINNABLE: u32 = 0x0400_0000;
 const UNIT_FLAG_PACIFIED: u32 = 0x0002_0000;
 
+/// `UNIT_FIELD_FLAGS_2` bit `0x4000`: ours lets the cursor serve any fighting unit (`0x7296ff`).
+const UNIT_FLAG2_SERVE_IN_COMBAT: u32 = 0x4000;
+
+/// What the cursor's service check reads beside the two units' fields.
+#[derive(Clone, Copy)]
+struct ServiceFacts {
+    /// The creature record's type flags, 0 while it is not loaded, as a null record reads.
+    type_flags: u32,
+    /// The unit has an attack target (`[unit+0xa20]`).
+    attacking: bool,
+    /// The unit is a vehicle with a record.
+    vehicle: bool,
+    /// The unit is in our party or raid.
+    in_group: bool,
+}
+
+/// The legs the unit cursor's service check (`0x729620`) puts ahead of the interact check, less
+/// our form's. The right-click asks the interact check alone (`0x7314d0`).
+fn service_cursor_refused(me: &ObjectStore, unit: &ObjectStore, facts: ServiceFacts) -> bool {
+    use crate::units::names::type_flags::{INTERACT_IN_COMBAT, INTERACT_WHILE_DEAD};
+    // Our taxi flight, charm and death (`0x729627`-`0x729648`).
+    if me.0.unit_flags() & crate::player::UNIT_FLAG_TAXI_FLIGHT != 0
+        || me.0.unit_charmed_by().is_some()
+        || me.0.unit_is_dead()
+    {
+        return true;
+    }
+    // A dead or charmed unit (`0x729699`-`0x7296c8`); a charmed vehicle passes.
+    if (unit.0.unit_is_dead() && facts.type_flags & INTERACT_WHILE_DEAD == 0)
+        || (unit.0.unit_charmed_by().is_some() && !facts.vehicle)
+    {
+        return true;
+    }
+    // A fighting unit (`0x7296d4`-`0x729708`, the combat test `0x71afb0`).
+    let fighting = unit.0.unit_flags() & UNIT_FLAG_PET_IN_COMBAT != 0 || facts.attacking;
+    if fighting
+        && facts.type_flags & INTERACT_IN_COMBAT == 0
+        && me.0.unit_flags2() & UNIT_FLAG2_SERVE_IN_COMBAT == 0
+    {
+        return true;
+    }
+    // A spellclick unit whose spellclick is refused loses every service (`0x72970a`-`0x72971c`).
+    let npc_flags = unit.0.unit_npc_flags();
+    npc_flags & npc_flags::SPELLCLICK != 0
+        && super::click::spell_clickable(npc_flags, unit.0.unit_flags2(), facts.in_group)
+            & npc_flags::SPELLCLICK
+            == 0
+}
+
 /// The spell the skin leg casts at a dead skinnable unit, shared by the cursor (`0x4f7e18`) and the
 /// click (`0x7313a3`): the skinning spell lookup's (`0x53bce0`) slot for it, refused for a player
 /// that the assist check passes (`0x7313c5`, `0x4f7e3a`), so a friendly body takes no skin leg.
@@ -957,6 +1006,8 @@ pub(super) struct CursorInputs<'w, 's> {
     range_units: crate::spell::RangeUnits<'w, 's>,
     player_vehicles: crate::units::vehicle::PlayerVehicles<'w, 's>,
     interaction: crate::units::vehicle::UnitInteraction<'w, 's>,
+    // The units' attack targets.
+    engaged: Query<'w, 's, &'static crate::units::creature_anim::Engaged>,
     quest: Res<'w, crate::frames::quest::QuestStatuses>,
     loot_cfg: Res<'w, crate::frames::loot::LootConfig>,
     keys: Res<'w, ButtonInput<KeyCode>>,
@@ -1045,6 +1096,7 @@ pub(super) fn classify(
         go_range,
         self_guid,
         ritual,
+        engaged,
     } = inputs;
     let party = super::party_of(group.as_deref());
     let skin_max_range = |spell_id: u32, target: Option<benilla_formats::RangeUnit>| -> f32 {
@@ -1168,8 +1220,44 @@ pub(super) fn classify(
                 .then_some((CursorKind::Attack, false));
         }
 
-        let dead = store.0.unit_is_dead();
-        if dead {
+        // A form the player may not leave bars the service cursor (`0x729620`).
+        let form = self_store.0.unit_shapeshift_form();
+        let form_flags = spells
+            .as_deref()
+            .and_then(|s| s.forms.get(&u32::from(form)))
+            .map_or(0, |f| f.flags);
+        let form_bars = crate::spell::validator::form_blocks_interact(form, form_flags)
+            && !auto.unshift(self_store, form_flags);
+        let record = store
+            .0
+            .object_entry()
+            .and_then(|entry| names.as_deref()?.creature_record(entry));
+        let facts = ServiceFacts {
+            type_flags: record.map_or(0, |r| r.type_flags),
+            attacking: hovered
+                .target
+                .and_then(|e| engaged.get(e).ok())
+                .is_some_and(|g| g.0 != 0),
+            vehicle: hovered
+                .target
+                .is_some_and(|e| player_vehicles.has_record(e)),
+            in_group: hovered
+                .guid
+                .zip(group.as_deref())
+                .is_some_and(|(guid, g)| g.is_member(guid)),
+        };
+        let interacts = super::can_interact(
+            Some(store),
+            factions.as_deref(),
+            reputations,
+            party,
+            Some(self_store),
+        );
+        // The cursor's own check (`0x729620`) picks the ladder, ahead of the dead unit's legs; it
+        // is not a reaction threshold.
+        let serves = !form_bars && interacts && !service_cursor_refused(self_store, store, facts);
+
+        if !serves && store.0.unit_is_dead() {
             if store.0.unit_lootable() {
                 // Grayed by the loot check's melee reach; the reference's mid-loot state block and
                 // open-loot-window override are not applied to units.
@@ -1205,31 +1293,9 @@ pub(super) fn classify(
             return None; // a plain corpse: Point
         }
 
-        // A form the player may not leave bars the service cursor (`0x729620`).
-        let form = self_store.0.unit_shapeshift_form();
-        let form_flags = spells
-            .as_deref()
-            .and_then(|s| s.forms.get(&u32::from(form)))
-            .map_or(0, |f| f.flags);
-        let form_bars = crate::spell::validator::form_blocks_interact(form, form_flags)
-            && !auto.unshift(self_store, form_flags);
-        // The interact check, asked through its timed wrapper, picks the ladder; it is not a
-        // reaction threshold.
-        if !form_bars
-            && super::can_interact(
-                Some(store),
-                factions.as_deref(),
-                reputations,
-                party,
-                Some(self_store),
-            )
-        {
+        if serves {
             let status = hovered.guid.and_then(|g| quest.status(g));
-            let cursor_name = store
-                .0
-                .object_entry()
-                .and_then(|entry| names.as_deref()?.creature_record(entry))
-                .and_then(|rec| rec.cursor_name.as_deref());
+            let cursor_name = record.and_then(|rec| rec.cursor_name.as_deref());
             // No matching bit clears the cursor without reaching the attack leg: Point, never the
             // sword.
             let ride = || {
@@ -1254,7 +1320,9 @@ pub(super) fn classify(
         ) {
             return None;
         }
-        attack_fork.set(true);
+        // The click forks on the interact check alone, so a unit only the cursor refuses is still
+        // talked to (`0x7314d0`).
+        attack_fork.set(!interacts);
         let mounted = crate::spell::validator::MountedGate::player(
             player.move_flags(),
             auto_dismount.as_deref(),

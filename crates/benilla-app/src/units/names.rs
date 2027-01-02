@@ -63,6 +63,12 @@ pub(crate) mod type_flags {
     /// `0x72671d`) the unit's body.
     pub(crate) const NO_HARMFUL_BODY_COLOUR: u32 = 0x40;
 
+    /// `0x80`: a dead one still takes the service cursor (`0x7296ac`).
+    pub(crate) const INTERACT_WHILE_DEAD: u32 = 0x80;
+
+    /// `0x40000`: a fighting one still takes the service cursor (`0x7296ea`).
+    pub(crate) const INTERACT_IN_COMBAT: u32 = 0x4_0000;
+
     /// `0x800`: the creature fights mounted (`0x715f70`).
     pub(crate) const MOUNTED_COMBAT: u32 = 0x800;
 

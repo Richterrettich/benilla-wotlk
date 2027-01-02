@@ -119,6 +119,15 @@ pub(crate) struct PlayerVehicles<'w, 's> {
 }
 
 impl PlayerVehicles<'_, '_> {
+    /// Whether the unit is a vehicle with a `Vehicle.dbc` record (`[[unit+0xf5c]+0xc]`).
+    pub(crate) fn has_record(&self, entity: Entity) -> bool {
+        self.vehicles.get(entity).is_ok_and(|v| {
+            self.tables
+                .as_ref()
+                .is_some_and(|t| t.vehicle(v.id).is_some())
+        })
+    }
+
     /// The arm's answer for the player `entity` with `guid`; `in_group` is its party or raid test.
     pub(crate) fn takes_us(&self, entity: Entity, guid: u64, in_group: bool) -> bool {
         in_group
