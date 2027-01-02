@@ -1392,8 +1392,10 @@ pub(crate) mod schedule_tests {
             "population_pulse",
             "toggle_mute",
         ];
-        // The combat log's miss lines, which 12340 writes too, and the props' light probes.
+        // 12340's notice to flag for PvP at a capture point (`0x5284d0`), the combat log's miss lines,
+        // which 12340 writes too, and the props' light probes.
         const GAME: &[&str] = &[
+            "benilla_app::game_world::outdoor_pvp::warn_unflagged",
             "benilla_app::spell::combat_log::log_missile_misses",
             "benilla_world::lighting::prop_probes::publish_prop_probes",
         ];
