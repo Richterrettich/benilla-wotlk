@@ -18,6 +18,7 @@ mod debug_verbs;
 mod debugstack;
 mod dispatch_bench;
 mod end_to_end;
+mod environment_metafield;
 mod events;
 mod font_object;
 mod frame_api;
