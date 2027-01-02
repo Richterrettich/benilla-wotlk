@@ -303,7 +303,7 @@ fn item_render_hides_the_unit_health_bar() {
 }
 
 /// A bag hover shows the instance's live `ITEM_FIELD_DURABILITY` (a death costs 10%, the spirit
-/// healer 25%); a template or link hover shows max/max.
+/// healer 25%); a template or link hover has no item object and no line (`0x62a9df`-`0x62aa2e`).
 #[test]
 fn real_instance_hover_renders_live_durability() {
     let mut s = script();
@@ -349,14 +349,14 @@ fn real_instance_hover_renders_live_durability() {
             if t and string.find(t, "DURABILITY") then found = t end
         end
         assert(found == "[DURABILITY 30/40]", "live pair on a bag hover, got " .. tostring(found))
-        -- The template/link hover of the SAME item keeps the authored full pair.
+        -- The template hover of the SAME item has no item object, so no line.
         SetItemByIdForTest(tt, 2264)
         found = nil
         for i = 1, tt:NumLines() do
             local t = getglobal("TTTextLeft" .. i):GetText()
             if t and string.find(t, "DURABILITY") then found = t end
         end
-        assert(found == "[DURABILITY 40/40]", "template hover stays full, got " .. tostring(found))
+        assert(found == nil, "a template hover has no line, got " .. tostring(found))
     "#,
     )
     .unwrap();
@@ -838,7 +838,7 @@ fn a_token_binds_only_for_the_loot_source_and_a_non_token_always() {
 }
 
 /// A chat link builds with a zero requester (`0x62dbbc`), and a token's link shows its bind line
-/// beside an open loot window too, where 12340 drops it (`0x627f02`, docs/DEVIATIONS.md).
+/// beside an open loot window too, where 12340 drops it (`0x627f02`, docs/deviations/bugs.md).
 #[test]
 fn a_linked_token_binds_whether_or_not_loot_is_open() {
     let mut s = script();

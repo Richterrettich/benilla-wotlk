@@ -376,6 +376,7 @@ pub use combat_log::{
     CombatLogEntry, CombatLogEvent, CombatLogInfo, CombatLogItem, CombatLogSpell, CombatLogStore,
     CombatLogUnit, Damage, Drain, Heal, Miss, MissType, OBJECT_NONE, RETENTION_CVAR,
 };
+pub use container::player_array_bag;
 pub use container::{
     BagAutoStore, ContainerMove, ContainerSlot, ContainerState, CursorWrite, EnchantConditionTest,
     EnchantConditionView, EnchantRequirementView, EnchantView, PendingWrap, PetitionSlotView,
@@ -485,8 +486,8 @@ pub use lfg::{
 pub use loot::{LootRow, LootState, LOOT_PORTRAIT_UNIT};
 pub use loot_roll::{LootRollEntry, LootRollsState};
 pub use macros::{
-    MacroBinding, MacroChange, MacroState, MacroTooltip, MacroView, MAX_ACCOUNT_MACROS,
-    MAX_MACRO_BODY, MAX_MACRO_INDEX, MAX_MACRO_NAME,
+    MacroBinding, MacroChange, MacroPick, MacroResolve, MacroState, MacroTooltip, MacroView,
+    MAX_ACCOUNT_MACROS, MAX_MACRO_BODY, MAX_MACRO_INDEX, MAX_MACRO_NAME,
 };
 pub use mail::{
     MailAttachmentView, MailComplaint, MailInboxRow, MailInvoice, MailPacket, MailRead,
@@ -502,7 +503,7 @@ pub(crate) use minimap::apply_model_attrs as apply_minimap_model_attrs;
 pub use model::{FontProbe, MacroIconSource, TextureProbe, TextureSizeProbe};
 pub(crate) use model::{Model, ModelCell};
 pub use party::{
-    GroupCells, GroupMembership, LootMaster, PartyLoot, PartyMemberInfo, PartyRequest, PartyState,
+    GroupCells, GroupMembership, GroupQuery, PartyLoot, PartyMemberInfo, PartyRequest, PartyState,
     RaidMemberInfo, SavedInstanceInfo,
 };
 pub use pet::{

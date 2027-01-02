@@ -416,3 +416,89 @@ fn the_profanity_filter_masks_an_events_texts() {
         assert_eq!(got, (night.clone(), night, format!("bring a {word}")));
     }
 }
+
+/// Map 631's lockouts on the 27th, one per `(difficulty, hour)`.
+fn lockouts_631(s: &mut UiScript, lockouts: &[(i32, i32)], resets: Vec<CalendarResetView>) {
+    s.run("CalendarSetAbsMonth(10, 2026)").unwrap();
+    let lockouts = lockouts
+        .iter()
+        .enumerate()
+        .map(|(i, &(difficulty, hour))| CalendarLockoutView {
+            map: 631,
+            difficulty,
+            reset: 2 * 86400 + (hour * 60 - (14 * 60 + 30)) * 60,
+            instance_id: 100 + i as u64,
+        })
+        .collect();
+    s.calendar_packet(CalendarWire::SendCalendar(Box::new(CalendarSnapshotView {
+        server_now: 1_000_000,
+        server_date: today().encode(),
+        lockouts,
+        reset_base: 1_000_000 - 5 * 86400,
+        resets,
+        ..Default::default()
+    })));
+}
+
+/// The index each verb gives back after naming the 27th's event `i`.
+fn indices(s: &UiScript, i: u32) -> [Vec<f64>; 2] {
+    [
+        eval_nums(
+            s,
+            &format!("CalendarOpenEvent(0, 27, {i}) return {{CalendarGetEventIndex()}}"),
+        ),
+        eval_nums(
+            s,
+            &format!(
+                "CalendarContextSelectEvent(0, 27, {i}) return {{CalendarContextGetEventIndex()}}"
+            ),
+        ),
+    ]
+}
+
+fn index(i: u32) -> [Vec<f64>; 2] {
+    let v = vec![0.0, 27.0, f64::from(i)];
+    [v.clone(), v]
+}
+
+/// The selection's difficulty tells two lockouts of one map and day apart (`0x5b90e9`).
+#[test]
+fn a_lockouts_index_takes_its_difficulty() {
+    let mut s = script();
+    lockouts_631(&mut s, &[(0, 14), (1, 14)], vec![]);
+    for i in [1, 2] {
+        assert_eq!(indices(&s, i), index(i));
+    }
+}
+
+/// A raid reset is found by its map alone, and a lockout and a reset alike in map and difficulty
+/// give the first of the two (`0x5b90d5`-`0x5b90f8`).
+#[test]
+fn a_raid_resets_index_takes_its_map_alone() {
+    let reset = CalendarResetView {
+        map: 631,
+        period: 7 * 86400,
+        offset: 0,
+    };
+    // The reset falls on the 27th at 14:30, after each of these lockouts.
+    for (difficulty, own) in [(1, 1), (0, 1)] {
+        let mut s = script();
+        s.run(r#"SetCVar("calendarShowResets", "1")"#).unwrap();
+        lockouts_631(&mut s, &[(difficulty, 13)], vec![reset.clone()]);
+        let hours = eval_nums(
+            &s,
+            "return {(select(2, CalendarGetDayEvent(0, 27, 1))), \
+             (select(2, CalendarGetDayEvent(0, 27, 2)))}",
+        );
+        assert_eq!(hours, [13.0, 14.0]);
+        assert_eq!(indices(&s, own), index(own));
+        // The reset's map finds the lockout first, whatever its difficulty.
+        assert_eq!(indices(&s, 2), index(1));
+    }
+    // A reset listed first does not take a heroic lockout's index.
+    let mut s = script();
+    s.run(r#"SetCVar("calendarShowResets", "1")"#).unwrap();
+    lockouts_631(&mut s, &[(1, 15)], vec![reset]);
+    assert_eq!(indices(&s, 1), index(1));
+    assert_eq!(indices(&s, 2), index(2));
+}

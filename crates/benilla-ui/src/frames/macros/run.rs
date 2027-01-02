@@ -21,7 +21,7 @@ const BAGS: i64 = 4;
 /// What a macro record is bound to, the reference's `[rec+0x564]`, `[rec+0x568]` and `[rec+0x56c]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BoundSpell {
-    /// No command line: a usable macro with no spell state.
+    /// No command line binds: a usable macro with no spell state.
     #[default]
     None,
     /// Spell `-1`: a command that names nothing; the bar greys the slot.
@@ -53,24 +53,62 @@ pub struct Program {
 }
 
 impl Program {
-    /// The command the resolve reads: the first. The reference passes over a leading option group
-    /// that fails, which is not built.
-    fn selected(&self) -> Option<&MacroCommand> {
-        self.commands.first()
-    }
-
-    /// Whether the command the resolve reads opens with an option group.
-    pub fn opens_with_group(&self) -> bool {
-        self.selected().is_some_and(|c| c.text.starts_with('['))
-    }
-
-    /// The `/castsequence` argument the resolve hands `QueryCastSequence`, `None` when the command
-    /// it reads is another.
-    pub fn sequence(&self) -> Option<&str> {
-        self.selected()
-            .filter(|c| c.kind == MacroCommandKind::Sequence)
+    /// The lines that open with `[...]` up to the first line read as it stands (`0x565114`).
+    pub fn leading_option_lines(&self) -> impl Iterator<Item = &str> {
+        self.commands
+            .iter()
             .map(|c| c.text.as_str())
+            .take_while(|t| t.starts_with('['))
     }
+}
+
+/// A line the resolve reads (`0x565100`-`0x56514d`): its kind and the scan's chosen text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickedLine<'a> {
+    pub kind: MacroCommandKind,
+    pub text: &'a str,
+}
+
+/// The resolve's pick: the line it binds, if any, and the target cell a passing group wrote (`0x5ef676`), kept across lines and read at `0x565381`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pick<'a> {
+    pub line: Option<PickedLine<'a>>,
+    pub target: u64,
+}
+
+/// Pick the line the resolve reads (`0x565100`-`0x56514d`): a `[` line through `evaluate` (`0x5f0df0`), first pass with non-empty text, else the first line as it stands; a passing group's target (`Some(&cell)`) replaces the cell's value whatever its text, an option with no group leaves it, and no line left binds nothing.
+pub fn pick_line<'a>(
+    commands: impl IntoIterator<Item = (MacroCommandKind, &'a str)>,
+    mut evaluate: impl FnMut(&'a str) -> Option<(&'a str, Option<u64>)>,
+) -> Pick<'a> {
+    let mut target = 0;
+    for (kind, text) in commands {
+        if text.starts_with('[') {
+            if let Some((chosen, written)) = evaluate(text) {
+                if let Some(guid) = written {
+                    target = guid;
+                }
+                if !chosen.is_empty() {
+                    return Pick {
+                        line: Some(PickedLine { kind, text: chosen }),
+                        target,
+                    };
+                }
+            }
+        } else {
+            return Pick {
+                line: Some(PickedLine { kind, text }),
+                target,
+            };
+        }
+    }
+    Pick { line: None, target }
+}
+
+/// The picked line's `/castsequence` text (`0x56522c`), `None` for another kind or no line.
+pub fn sequence_text(picked: Option<PickedLine<'_>>) -> Option<&str> {
+    let line = picked?;
+    (line.kind == MacroCommandKind::Sequence).then_some(line.text)
 }
 
 /// A macro body's non-empty lines, each trimmed.
@@ -113,7 +151,7 @@ pub fn leading_number(word: &str) -> i64 {
         })
 }
 
-/// The slot a `<slot>` or `<bag> <slot>` argument names (`0x56538f`-`0x56545d`), `None` outside
+/// The slot a `<slot>` or `<bag> <slot>` argument names (`0x5651b4`-`0x56530c`), `None` outside
 /// the slots it can reach.
 pub fn item_at(text: &str) -> Option<ItemAt> {
     let (first, rest) = text.split_once(' ').unwrap_or((text, ""));
@@ -150,24 +188,20 @@ pub trait MacroLookups {
     fn item_at(&mut self, at: ItemAt) -> Option<u32>;
 }
 
-/// The resolve (`0x5650c0`): the selected command's argument, a random list cut at its first comma,
-/// a sequence replaced by `answer`, what `QueryCastSequence` said of it (its text stays when it
-/// said nothing), an `/equipslot` past its slot number. A name is an item's before it is a
-/// spell's, and `/equip` and `/equipslot` take items alone; a number names a slot.
-pub fn resolve(
-    program: &Program,
+/// The binding half (`0x56519e`-`0x56537f`): random cut at its first comma, sequence replaced by `answer`, equipslot past its number, item before spell, a number a slot.
+pub fn resolve_line(
+    picked: Option<PickedLine<'_>>,
     answer: Option<&str>,
     lookups: &mut impl MacroLookups,
 ) -> BoundSpell {
-    let Some(command) = program.selected() else {
+    let Some(line) = picked else {
         return BoundSpell::None;
     };
-    let text = command.text.as_str();
-    let text = match command.kind {
-        MacroCommandKind::Random => spaces_off(text.split(',').next().unwrap_or(text)),
-        MacroCommandKind::Sequence => spaces_off(answer.unwrap_or(text)),
-        MacroCommandKind::EquipToSlot => past_slot_number(text),
-        _ => text,
+    let text = match line.kind {
+        MacroCommandKind::Random => spaces_off(line.text.split(',').next().unwrap_or(line.text)),
+        MacroCommandKind::Sequence => spaces_off(answer.unwrap_or(line.text)),
+        MacroCommandKind::EquipToSlot => past_slot_number(line.text),
+        _ => line.text,
     };
     if starts_with_digit(text) {
         return item_at(text)
@@ -179,7 +213,7 @@ pub fn resolve(
         item => return BoundSpell::Item(item),
     }
     if matches!(
-        command.kind,
+        line.kind,
         MacroCommandKind::Equip | MacroCommandKind::EquipToSlot
     ) {
         return BoundSpell::Unresolved;

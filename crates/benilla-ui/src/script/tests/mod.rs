@@ -9,13 +9,16 @@ mod backdrop;
 mod bool_arguments;
 mod button;
 mod channel;
+mod colour_reads;
 pub(super) mod common;
 mod cooldown;
 mod create_frame_template;
 mod cvar_bindings;
 mod debug_verbs;
+mod debugstack;
 mod dispatch_bench;
 mod end_to_end;
+mod environment_metafield;
 mod events;
 mod font_object;
 mod frame_api;
@@ -44,20 +47,25 @@ mod player_state;
 mod reference_surface;
 mod region_map;
 mod regions;
+mod removemulti;
 mod resize_bounds;
 mod script_names;
 mod scrollframe;
+mod setfenv;
 mod setparent;
 mod simplehtml;
 mod size_changed;
 mod slider;
 mod spell_predicates;
+mod stack_limit;
 mod statusbar;
 mod stdlib;
 mod structure_queries;
+mod table_remove;
 mod talent;
 mod taxi;
 mod texcoord_font;
+mod time_table;
 mod tooltip;
 mod tooltip_item;
 mod tooltip_spell;
@@ -512,8 +520,10 @@ fn error_handler_runs_synchronously_with_live_stack_and_locals() {
         msg.contains("SyncProbe.lua:") && msg.contains("bad argument #1 to 'format'"),
         "msg: {msg:?}"
     );
+    // `failing_callee` is called through an upvalue, a frame 12340's `debugstack` leaves unnamed
+    // (`0x817b11`): its line and where the function starts.
     assert!(
-        stack.contains("SyncProbe.lua:") && stack.contains("failing_callee"),
+        stack.contains("SyncProbe.lua:17: in function <SyncProbe.lua:15>"),
         "stack must include the failing frame: {stack:?}"
     );
     assert!(

@@ -546,6 +546,27 @@ impl PlayerLookup<'_, '_> {
     }
 }
 
+impl PlayerLookup<'_, '_> {
+    /// Whether the resolver's name scan with typemask 8 and no filter finds a held unit: any
+    /// creature, pet or player whose name answers `query` (`0x51ffe0`).
+    pub(crate) fn held_unit_named(&self, names: &NameCache, query: &str, mode: Match) -> bool {
+        !query.is_empty()
+            && self.units.iter().any(|(_, g, _, store)| {
+                let Some(store) = store.filter(|s| s.0.is_unit()) else {
+                    return false;
+                };
+                let Some(name) = names.peek_unit(g.0, Some(store)) else {
+                    return false;
+                };
+                // A dash asks for the realm form (`0x5202a5`).
+                match names.player_realm(g.0).filter(|_| query.contains('-')) {
+                    Some(realm) => name_matches(query, &format!("{name}-{realm}"), mode),
+                    None => name_matches(query, name, mode),
+                }
+            })
+    }
+}
+
 /// `DoEmote`'s name search past the token words, which needs only a guid. The token resolver's name
 /// half (`0x60a630`) takes the active player, then the raid or else the party, by the whole name;
 /// the scan (`0x52027e`) walks the party slots, then the raid, each member with no object and a
@@ -791,20 +812,15 @@ pub(crate) fn follow_gate(
     FollowGate::Pass { guid, name }
 }
 
-/// `FollowUnit`'s arm past its cancel: the follow set, and us stood up (`0x7274a4`, `0x72759b`).
-/// Follow sends nothing on the wire.
+/// `FollowUnit`'s arm past its cancel (`0x7274a4`): the follow set. Follow sends nothing on the
+/// wire; the caller stands us up behind it (`0x72759b`).
 pub(crate) fn start_follow(
     In(guid): In<u64>,
-    me: Query<&ObjectStore, With<SelfPlayer>>,
     mut follow: ResMut<crate::player::FollowState>,
-    mut stand: MessageWriter<crate::player::StandStateRequest>,
     clock: crate::runtime::async_clock::AsyncClock,
 ) {
     info!("follow: now following guid {guid:#x}");
     follow.start(guid, clock.now());
-    if me.single().is_ok_and(|s| s.0.unit_stand_state() != 0) {
-        stand.write(crate::player::StandStateRequest { state: 0 });
-    }
 }
 
 /// Everything [`scan::commit`], the one selection-set path, needs.
@@ -1599,7 +1615,6 @@ mod tests {
             world.init_resource::<crate::spell::AutoRepeatActive>();
             world.init_resource::<crate::frames::loot::LootState>();
             world.init_resource::<crate::frames::loot::LootLatch>();
-            world.init_resource::<Messages<crate::units::creature_anim::SheathRequest>>();
             world.init_resource::<super::super::AssistAttack>();
             world.init_resource::<GuidIndex>();
             world.init_resource::<benilla_session::net::Reputations>();

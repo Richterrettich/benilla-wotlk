@@ -1,12 +1,13 @@
 //! Floating combat text, the reference's WORLDTEXTSTRING engine.
 //!
 //! A handler picks a category 0-10 and submits a string over the recipient. The text is
-//! world-anchored: the unit's overhead anchor is snapshotted at spawn (slot 18, else
-//! `feet + scale × bbox_z × 1.25`), moved `z − 1/3`, and re-projected every frame, rising and
-//! fading per its row. Numbers are bare `"%d"`, misses localized words; at most 4 texts per unit, a
-//! hard drop. Damage over yourself is suppressed at the emitters (Gate A, `0x71f990`/`0x722340`);
-//! the XP emitter (category 4) is self-anchored and skips it. Your own heals float green
-//! (`0x722440`).
+//! world-anchored: the unit's overhead anchor is snapshotted at spawn (slot 18, else `feet + scale
+//! × bbox_z × 1.25`), moved `z − 1/3`, held under the view's top ([`ViewLine`]) and re-projected
+//! every frame, rising and fading per its row. While the camera holds a transport the point is kept
+//! in its space (`0x7e5ea1`, `0x7e7135`). Numbers are bare `"%d"`, misses localized words; at most
+//! 4 texts per unit, a hard drop. Damage over yourself is suppressed at the emitters (Gate A,
+//! `0x71f990`/`0x722340`); the XP emitter (category 4) is self-anchored and skips it. Your own
+//! heals float green (`0x722440`).
 //!
 //! Colour: the emitters key `B` (no spell record, or `AttributesEx3` bit 15, the sign of byte
 //! `SpellRec+0x25`) and `K` (the `0x7190a0` source class). Under the `CombatDamage` master, self
@@ -73,11 +74,46 @@ pub(crate) struct CombatTextSpawn {
     pub(crate) color: Option<u32>,
 }
 
+/// Where the line a tenth of the view's height below its top edge is in NDC, y up: the upper
+/// corners moved to 0.1 of the lower and 0.9 of the upper (`0x7e5d1b`-`0x7e5e49`).
+const LINE_NDC_Y: f32 = 0.8;
+
+/// The plane through the eye and that line, which `0x7e5c30` holds a new text under.
+struct ViewLine {
+    eye: Vec3,
+    ahead: Vec3,
+    normal: Vec3,
+}
+
+impl ViewLine {
+    fn new(cam: &Camera, pose: &GlobalTransform) -> Option<Self> {
+        // The rays from the rotation alone, exact however far the eye is from the origin.
+        let turn = GlobalTransform::from(Transform::from_rotation(pose.rotation()));
+        let ray = |x| cam.ndc_to_world(&turn, Vec3::new(x, LINE_NDC_Y, 0.5));
+        Some(Self {
+            eye: pose.translation(),
+            ahead: *pose.forward(),
+            normal: ray(-1.0)?.cross(ray(1.0)?),
+        })
+    }
+
+    /// The line's height straight above or below `at`, `None` where the plane is met only behind the
+    /// eye. The client divides by the normal's up part unguarded (`0x7e5e77`) and takes that height
+    /// too, which hides a text in plain view (docs/deviations/bugs.md).
+    fn height(&self, at: Vec3) -> Option<f32> {
+        let d = at - self.eye;
+        let up = -(self.normal.x * d.x + self.normal.z * d.z) / self.normal.y;
+        (self.ahead.dot(Vec3::new(d.x, up, d.z)) > 0.0).then_some(self.eye.y + up)
+    }
+}
+
 /// One live WORLDTEXTSTRING. `pos` is a spawn-time snapshot, so a unit that walks away leaves its
 /// numbers behind; `anchor` is kept for the per-unit cap.
 struct WorldText {
     anchor: Entity,
+    /// In the world, or in the transport's space when `on_transport`.
     pos: Vec3,
+    on_transport: bool,
     born: f64,
     text: String,
     category: u8,
@@ -159,11 +195,13 @@ pub(crate) fn float_combat_text(
     mut bucket: Local<crate::ui_host::smart_rect::SmartBucket>,
     // Absent in a bare test world, which draws the default face.
     font: Option<Res<DamageTextFont>>,
-    // The camera's distance and target; absent in a bare test world, which is third person.
-    (rig, subject, body): (
+    // The camera's distance, target and transport, which the index finds; absent in a bare test
+    // world, which is third person on none.
+    (rig, subject, body, index): (
         Option<Res<crate::player::CameraControl>>,
         Option<Res<crate::player::ViewSubject>>,
         Query<Entity, With<benilla_session::net::Embodied>>,
+        Option<Res<benilla_session::net::GuidIndex>>,
     ),
 ) {
     let now = time.elapsed_secs_f64();
@@ -175,12 +213,26 @@ pub(crate) fn float_combat_text(
     let rect = cam.as_ref().and_then(|(c, _)| view.on(c));
     // The camera's target (`[cam+0x88]`) while in first person: no text is created over it
     // (`0x7e6049`-`0x7e6063`), and a live one is dropped (`0x7e51da`-`0x7e5214`).
-    let first_person =
-        rig.filter(|r| r.in_first_person())
-            .and_then(|_| match subject.and_then(|s| s.remote) {
-                Some(remote) => Some(remote.entity),
-                None => body.single().ok(),
-            });
+    let first_person = rig.as_ref().filter(|r| r.in_first_person()).and_then(|_| {
+        match subject.and_then(|s| s.remote) {
+            Some(remote) => Some(remote.entity),
+            None => body.single().ok(),
+        }
+    });
+    // The camera's transport, a game object (`0x4d4db0` with type mask `0x20`), where it is drawn
+    // this frame.
+    let transport = rig
+        .as_ref()
+        .map(|r| r.held_transport())
+        .filter(|&g| {
+            benilla_protocol::guid::is_transport(g) || benilla_protocol::guid::is_gameobject(g)
+        })
+        .and_then(|g| index.as_ref()?.0.get(&g).copied())
+        .and_then(|e| transforms.get(e).ok());
+    let line = cam
+        .as_ref()
+        .filter(|_| rect.is_some_and(|r| !r.is_empty()))
+        .and_then(|(c, pose)| ViewLine::new(c, pose));
     for spawn in spawns.read() {
         // Category 10 (threat update, `0x71929c` -> `0x7e5100` -> `0x7e50a0`) deletes any prior
         // category-10 text on the same unit before allocating its slot.
@@ -210,7 +262,7 @@ pub(crate) fn float_combat_text(
         let Ok(tf) = transforms.get(spawn.anchor) else {
             continue; // anchor despawned before the spawn landed
         };
-        // The spawn snapshot: the overhead anchor, then `z − 1/3`.
+        // The spawn snapshot: the overhead anchor less 1/3, then under the view's line.
         let overhead = overhead_anchor(
             spawn.anchor,
             tf,
@@ -224,6 +276,14 @@ pub(crate) fn float_combat_text(
             "fct: \"{}\" (cat {}) over {:?}",
             spawn.text, spawn.category, spawn.anchor
         );
+        let mut pos = overhead - Vec3::Y / 3.0;
+        // A start above the line drops to it less the whole rise, which ends on it
+        // (`0x7e5e4e`-`0x7e5e9c`).
+        if let Some(height) = line.as_ref().and_then(|l| l.height(pos)) {
+            if pos.y > height {
+                pos.y = height - CATEGORIES[spawn.category as usize].rise;
+            }
+        }
         if benilla_assets::trace::enabled() {
             let via_attach = anchors.get(spawn.anchor).is_ok_and(|a| {
                 a.points
@@ -232,21 +292,25 @@ pub(crate) fn float_combat_text(
             benilla_assets::trace::line(
                 "fct",
                 &format!(
-                    "spawn \"{}\" cat={} anchor={:?} pos=({:.3},{:.3},{:.3}) attach18={}",
+                    "spawn \"{}\" cat={} anchor={:?} pos=({:.3},{:.3},{:.3}) attach18={} start={:.3}",
                     spawn.text,
                     spawn.category,
                     spawn.anchor,
                     overhead.x,
                     overhead.y,
                     overhead.z,
-                    via_attach
+                    via_attach,
+                    pos.y
                 ),
             );
         }
-        let pos = overhead - Vec3::Y / 3.0;
+        if let Some(t) = transport {
+            pos = t.compute_affine().inverse().transform_point3(pos);
+        }
         texts.0.push(WorldText {
             anchor: spawn.anchor,
             pos,
+            on_transport: transport.is_some(),
             born: now,
             text: capped(&spawn.text).to_owned(),
             category: spawn.category,
@@ -293,9 +357,19 @@ pub(crate) fn float_combat_text(
         let cat = &CATEGORIES[t.category as usize];
         let elapsed_ms = ((now - t.born) * 1000.0) as f32;
         let life = elapsed_ms / cat.dur_ms;
+        // Back into the world through the transport held now (`0x7e7135`-`0x7e719c`); a text whose
+        // transport was boarded or left since is dropped (docs/deviations/bugs.md).
+        let at = match (t.on_transport, transport) {
+            (true, Some(s)) => s.transform_point(t.pos),
+            (false, None) => t.pos,
+            _ => {
+                culled.push(i);
+                continue;
+            }
+        };
         // The rise, the distance by the share of the life lived (`0x7e6590`), enters world z before
         // projection.
-        let world = t.pos + Vec3::Y * (cat.rise * life);
+        let world = at + Vec3::Y * (cat.rise * life);
         // Refused behind the camera or off the world frame's sides alone (`0x7e7208`, `0x7e7210`);
         // above or below, the seat's bounds take it (`0x7e7292`-`0x7e72ea`).
         let on_screen = rect.project(cam, &cam_tf, world).filter(|p| rect.spans(*p));
@@ -683,6 +757,143 @@ mod tests {
         });
         float_both(&mut app);
         assert_eq!((over(&app, me), over(&app, other)), (1, 0));
+    }
+
+    /// A 1024x768 world view from `eye` turned to `pitch` (positive up), far from the origin.
+    fn view_app(eye: Vec3, pitch: f32) -> (App, Camera, Transform) {
+        use bevy::camera::RenderTargetInfo;
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = Mat4::perspective_infinite_reverse_rh(
+            benilla_world::view::CAM_FOVY,
+            1024.0 / 768.0,
+            0.2,
+        );
+        camera.computed.target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(1024, 768),
+            scale_factor: 1.0,
+        });
+        let pose = Transform::from_translation(eye)
+            .with_rotation(Quat::from_rotation_y(0.7) * Quat::from_rotation_x(pitch));
+        let mut app = App::new();
+        app.add_plugins(bevy::time::TimePlugin)
+            .add_message::<CombatTextSpawn>()
+            .init_resource::<WorldTexts>()
+            .init_resource::<UiQuads>()
+            .init_resource::<benilla_world::camera_step::WorldViewRect>()
+            .add_systems(Update, float_combat_text);
+        app.world_mut().spawn((camera.clone(), pose, WorldCamera));
+        (app, camera, pose)
+    }
+
+    /// The screen pixel of a world point, y down.
+    fn on_screen(camera: &Camera, pose: Transform, at: Vec3) -> Vec2 {
+        let rect = benilla_world::camera_step::WorldViewRect::default()
+            .on(camera)
+            .unwrap();
+        rect.project(camera, &GlobalTransform::from(pose), at)
+            .unwrap()
+    }
+
+    /// Floats one text over a unit standing at `at` and returns its stored point.
+    fn float_at(app: &mut App, at: Vec3, category: u8) -> Vec3 {
+        let anchor = app.world_mut().spawn(Transform::from_translation(at)).id();
+        app.world_mut().write_message(CombatTextSpawn {
+            anchor,
+            text: "7".into(),
+            category,
+            color: None,
+        });
+        app.update();
+        let texts = &app.world().resource::<WorldTexts>().0;
+        texts.iter().find(|t| t.anchor == anchor).unwrap().pos
+    }
+
+    /// `0x7e5e4e`-`0x7e5e9c`: a start above the line a tenth below the top edge drops so that its
+    /// rise ends on that line; one under it stays at `z − 1/3`; a still text goes to the line.
+    #[test]
+    fn a_start_above_the_line_ends_its_rise_on_it() {
+        let eye = Vec3::new(5842.4, 650.0, -595.6);
+        for pitch in [-1.2, -0.5, -0.2, 0.0, 0.4] {
+            let (mut app, camera, pose) = view_app(eye, pitch);
+            // 6 yd out along the view's heading, well above the top edge.
+            let ahead = Quat::from_rotation_y(0.7) * Vec3::new(1.5, 0.0, -6.0);
+            let tall = eye + ahead + Vec3::Y * 20.0;
+            for category in [0u8, 2, 8] {
+                let rise = CATEGORIES[usize::from(category)].rise;
+                let pos = float_at(&mut app, tall, category);
+                assert_eq!((pos.x, pos.z), (tall.x, tall.z));
+                let end = on_screen(&camera, pose, pos + Vec3::Y * rise);
+                assert!(
+                    (end.y - 76.8).abs() < 0.5,
+                    "pitch {pitch} category {category}: {end}"
+                );
+            }
+            let low = eye + ahead - Vec3::Y * 20.0;
+            assert_eq!(float_at(&mut app, low, 0), low - Vec3::Y / 3.0);
+        }
+    }
+
+    /// Looking up more than about 68 degrees the line's plane tips past vertical, and the client's
+    /// unguarded divide (`0x7e5e77`) puts a text in view far under the eye. Here it stays over its
+    /// unit, also straight over the eye just before the plane tips.
+    #[test]
+    fn looking_steeply_up_leaves_a_text_in_view() {
+        let eye = Vec3::new(5842.4, 650.0, -595.6);
+        let heading = Quat::from_rotation_y(0.7);
+        for (pitch, out) in [(67f32, 0.3), (69.0, -1.0), (80.0, -2.0), (89.0, -0.5)] {
+            let (mut app, camera, pose) = view_app(eye, pitch.to_radians());
+            let overhead = eye + heading * Vec3::new(0.0, 11.0, out);
+            let pos = float_at(&mut app, overhead, 0);
+            assert_eq!(pos, overhead - Vec3::Y / 3.0, "pitch {pitch}");
+            let seen = on_screen(&camera, pose, pos);
+            assert!((0.0..768.0).contains(&seen.y), "pitch {pitch}: {seen}");
+        }
+    }
+
+    /// `0x7e5ea1`, `0x7e7135`: a text made while the camera holds a transport is drawn where that
+    /// transport is now, and is dropped once the camera holds none.
+    #[test]
+    fn a_text_made_on_a_transport_travels_with_it() {
+        use crate::player::CameraControl;
+        let _ = benilla_formats::wow_data_or_skip!();
+        let eye = Vec3::new(5842.4, 650.0, -595.6);
+        let (mut app, camera, pose) = view_app(eye, -0.3);
+        const BOAT: u64 = 0x1FC0_0000_0000_0001;
+        let start = Transform::from_translation(eye - Vec3::new(30.0, 5.0, 12.0))
+            .with_rotation(Quat::from_rotation_y(1.1));
+        let boat = app.world_mut().spawn(start).id();
+        app.insert_resource(benilla_session::net::GuidIndex(
+            [(BOAT, boat)].into_iter().collect(),
+        ))
+        .insert_resource(CameraControl::holding_for_test(BOAT))
+        .insert_resource(UiFontAtlas::for_test(1.0).expect("the client faces open"));
+        // A still category under the line, so the drawn point holds.
+        let at = eye + Quat::from_rotation_y(0.7) * Vec3::new(0.0, -4.0, -10.0);
+        float_at(&mut app, at, 2);
+        // Where the ink's bottom centre is drawn.
+        let drawn = |app: &App| {
+            let quads = &app.world().resource::<UiQuads>().overlays;
+            let b = quads.last().unwrap().rect;
+            Vec2::new(b.center().x, b.max.y)
+        };
+        let point = at - Vec3::Y / 3.0;
+        let before = drawn(&app);
+        assert!(before.distance(on_screen(&camera, pose, point)) < 2.0);
+
+        // The boat sails and turns: the number keeps its place on the deck.
+        let moved = Transform::from_translation(start.translation + Vec3::new(1.5, 0.5, -1.0))
+            .with_rotation(Quat::from_rotation_y(1.15));
+        let local = start.compute_affine().inverse().transform_point3(point);
+        *app.world_mut().get_mut::<Transform>(boat).unwrap() = moved;
+        app.world_mut().resource_mut::<UiQuads>().overlays.clear();
+        app.update();
+        let there = on_screen(&camera, pose, moved.transform_point(local));
+        assert!(there.distance(before) > 20.0, "the move shows");
+        assert!(drawn(&app).distance(there) < 2.0, "{} {there}", drawn(&app));
+
+        app.insert_resource(CameraControl::holding_for_test(0));
+        app.update();
+        assert!(app.world().resource::<WorldTexts>().0.is_empty());
     }
 
     /// The cull's walk collects indices unsorted, against the list before removal.

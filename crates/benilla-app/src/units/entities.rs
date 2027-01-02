@@ -511,6 +511,16 @@ impl GameObjects {
         }
     }
 
+    /// Gives a display its model's handle, as the load that asks for it does.
+    #[cfg(test)]
+    pub(crate) fn set_model(&mut self, display_id: u32, handle: ModelHandle) {
+        let model = DisplayModel {
+            handle,
+            ..display::empty_shell()
+        };
+        self.models.insert(display_id, model);
+    }
+
     /// A display's `GameObjectDisplayInfo` `ModelName`.
     pub(crate) fn model_path(&self, display_id: u32) -> Option<&str> {
         self.catalog.model_path(display_id)
@@ -528,6 +538,20 @@ impl GameObjects {
             .get(&display_id)
             .filter(|dm| dm.parts.is_some())
             .map(|dm| dm.bbox_local)
+    }
+
+    /// Whether a display's model can still arrive: it names one whose load has not failed.
+    pub(crate) fn model_may_arrive(&self, display_id: u32, assets: &AssetServer) -> bool {
+        if self.catalog.model_path(display_id).is_none() {
+            return false;
+        }
+        // No entry yet: its load is not asked for.
+        match self.models.get(&display_id).map(|dm| &dm.handle) {
+            None => true,
+            Some(ModelHandle::M2(h)) => !assets.load_state(h).is_failed(),
+            Some(ModelHandle::Wmo(h)) => !assets.load_state(h).is_failed(),
+            Some(ModelHandle::None) => false,
+        }
     }
 
     /// A WMO display's model, once loaded; `None` for an M2 or model-less display.

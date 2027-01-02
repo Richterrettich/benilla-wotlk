@@ -915,6 +915,16 @@ pub(super) struct HeldTransport {
 }
 
 impl HeldTransport {
+    /// The guid held (`[cam+0xa0]`), 0 for none.
+    pub(super) fn guid(&self) -> u64 {
+        self.guid
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_guid_for_test(&mut self, guid: u64) {
+        self.guid = guid;
+    }
+
     /// `unit`'s vehicle camera.
     fn cam(&self, unit: Entity) -> Option<usize> {
         self.cams.iter().position(|c| c.unit == unit)

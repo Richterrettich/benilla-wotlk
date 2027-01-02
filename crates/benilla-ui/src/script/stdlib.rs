@@ -45,18 +45,27 @@ pub(super) fn sandbox(lua: &Lua) -> mlua::Result<()> {
     // reads line 1 as a frame. `AceLibrary.lua:139` needs 5.0's ``in function `name'`` quoting,
     // not later Luas' `'name'`. `start` defaults to 1, the caller; `count1`/`count2` are 5.0's
     // `LEVELS1`/`LEVELS2`, which `FuBarPlugin-2.0.lua:752` relies on with `debugstack(6, 1, 0)`.
+    // Each is read only while the first argument left is a number or a numeric string
+    // (`lua_isnumber`, then `lua_remove`), as the low 32 bits of its truncation (`0x817967`,
+    // `0x8179a4`, `0x8179e4`).
     g.set(
         "debugstack",
         lua.create_function(|lua, args: Variadic<Value>| {
-            let num = |v: Option<&Value>, default: usize| match v {
-                Some(Value::Integer(i)) => usize::try_from(*i).unwrap_or(0),
-                Some(Value::Number(n)) if *n >= 0.0 => *n as usize,
-                _ => default,
-            };
-            let start = num(args.first(), 1);
-            let count1 = num(args.get(1), 12);
-            let count2 = num(args.get(2), 10);
-            Ok(traceback_frames(lua, start, count1, count2))
+            let mut numbers = args
+                .iter()
+                .map_while(|v| super::binding_abi::number_of(lua, v).ok().flatten())
+                .take(3)
+                .map(super::binding_abi::chop);
+            let start = numbers.next().unwrap_or(1);
+            let count1 = numbers.next().unwrap_or(12);
+            let count2 = numbers.next().unwrap_or(10);
+            Ok(traceback_frames(
+                lua,
+                start,
+                count1,
+                count2,
+                FrameNames::Debugstack,
+            ))
         })?,
     )?;
 
@@ -186,6 +195,62 @@ pub(super) fn update_fire(lua: &Lua) -> mlua::Result<mlua::Function> {
 /// The wrapper's chunk name; its frames, and the `xpcall` between them, end a handler's traceback.
 const PCALL_CHUNK: &str = "=handler_pcall";
 
+/// The wrappers' `xpcall` lines in [`PCALL_CHUNK`] (which all three share), as `(line the function
+/// starts on, line it runs)`. At [`XPCALL_DIRECT`] the wrapper's `xpcall` calls the handler or
+/// chunk itself: `handler_pcall` with no arguments (`RunScript`, secure chunks), so a
+/// `(tail call)` above that `xpcall` is the chunk's own. At [`XPCALL_THUNK`] it calls a thunk that
+/// tail-calls the handler (`handler_pcall` with arguments, `update_fire`), so the thunk is lost
+/// and one `(tail call)` level stands above the `xpcall` in its place. `focus_unit`'s thunk calls
+/// the lookup without a tail call and stays a frame, so the walk reaches it first.
+const XPCALL_DIRECT: [(usize, usize); 1] = [(2, 4)];
+const XPCALL_THUNK: [(usize, usize); 2] = [(2, 6), (4, 9)];
+
+/// What the walk needs to know of a frame besides its text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    C,
+    TailCall,
+    Lua,
+    /// A frame of the wrappers ([`PCALL_CHUNK`]), and where in them it stands.
+    Wrapper(WrapperAt),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrapperAt {
+    /// At its `xpcall` of the handler itself ([`XPCALL_DIRECT`]).
+    Xpcall,
+    /// At its `xpcall` of a thunk that tail-calls the handler ([`XPCALL_THUNK`]).
+    XpcallOfThunk,
+    /// Anywhere else: a thunk that stays a frame.
+    Elsewhere,
+}
+
+/// A frame's text and kind, from one read of each field (`lua_getinfo` `S`, `l` and `n`).
+fn described(d: &mlua::Debug, names_by: FrameNames) -> (String, FrameKind) {
+    let src = d.source();
+    let current_line = d.current_line();
+    let text = traceback_frame(&src, &d.names(), current_line, names_by);
+    (text, frame_kind(&src, current_line))
+}
+
+fn frame_kind(src: &mlua::DebugSource, current_line: Option<usize>) -> FrameKind {
+    if src.source.as_deref() == Some(PCALL_CHUNK) {
+        let at = (src.line_defined.unwrap_or(0), current_line.unwrap_or(0));
+        return FrameKind::Wrapper(if XPCALL_DIRECT.contains(&at) {
+            WrapperAt::Xpcall
+        } else if XPCALL_THUNK.contains(&at) {
+            WrapperAt::XpcallOfThunk
+        } else {
+            WrapperAt::Elsewhere
+        });
+    }
+    match src.what {
+        "C" => FrameKind::C,
+        "tail" => FrameKind::TailCall,
+        _ => FrameKind::Lua,
+    }
+}
+
 /// The chunk name of the base library functions written in Lua, C functions in the reference.
 const STDLIB_CHUNK: &str = "=[benilla wow stdlib]";
 
@@ -251,7 +316,7 @@ pub(super) fn pcall_outcome((ok, err): (bool, Value)) -> mlua::Result<()> {
 /// the registered `seterrorhandler` callback synchronously while the raising stack is still live
 /// (`0x819730`), so `debugstack` and `debuglocals` inside it see the failing frame.
 fn error_with_traceback(lua: &Lua, e: Value) -> mlua::Result<Value> {
-    let frames = traceback_frames(lua, 1, 12, 10);
+    let frames = traceback_frames(lua, 1, 12, 10, FrameNames::Stock);
     let frames: Vec<&str> = frames.lines().collect();
     let traceback = format!("stack traceback:\n\t{}", frames.join("\n\t"));
     let bare = match &e {
@@ -941,16 +1006,91 @@ fn install_extras(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// `time()` and `date([format [, when]])`: 1.12 engine globals, Lua 5.0's `os.time`/`os.date`
-/// hoisted. `time` is wall-clock epoch seconds, as addons persist it across sessions.
+/// `time(t)`'s fields, in 12340's order (`0x8176aa`-`0x817843`): `sec`, `min` and `hour` (0, 0 and
+/// 12 when not a number), `day`, `month` and `year` (required), each through `lua_isnumber` and
+/// `lua_tointeger`, then `isdst`, which a UTC time has no use for. `None` where the runtime's
+/// 32-bit `mktime` (`0x88e157`) fails.
+fn time_of_table(lua: &Lua, t: &mlua::Table) -> mlua::Result<Option<i32>> {
+    let field = |key: &str, default: Option<i32>| -> mlua::Result<i32> {
+        let v: Value = t.get(key)?;
+        match super::binding_abi::number_of(lua, &v)? {
+            Some(n) => Ok(super::binding_abi::tointeger(n)),
+            None => default.ok_or_else(|| {
+                super::formatted_text::raise(lua, &format!("field '{key}' missing in date table"))
+            }),
+        }
+    };
+    let sec = field("sec", Some(0))?;
+    let min = field("min", Some(0))?;
+    let hour = field("hour", Some(12))?;
+    let day = field("day", None)?;
+    let month = field("month", None)?.wrapping_sub(1);
+    let year = field("year", None)?.wrapping_sub(1900);
+    let _isdst: Value = t.get("isdst")?;
+    Ok(mktime32(sec, min, hour, day, month, year))
+}
+
+/// The runtime's 32-bit `mktime` (`0x88e157`) on a UTC zone: years 1969 to 2039 (`tm_year` 69 to
+/// 139), before and after the month is brought into 0..11 (`0x88e190`, `0x88e1c3`); the days to
+/// the month (`0xab7970`) and the leap day of a year divisible by 4; then the day, hours, minutes
+/// and seconds added and multiplied in, any 32-bit overflow failing. A time before 1970 fails in
+/// the runtime's `localtime` (`0x88df06`). A zone without summer time has no shift for `isdst`.
+fn mktime32(sec: i32, min: i32, hour: i32, day: i32, mut month: i32, mut year: i32) -> Option<i32> {
+    const DAYS: [i32; 12] = [-1, 30, 58, 89, 119, 150, 180, 211, 242, 272, 303, 333];
+    const YEARS: std::ops::RangeInclusive<i32> = 69..=139;
+    if !YEARS.contains(&year) {
+        return None;
+    }
+    if !(0..=11).contains(&month) {
+        year += month / 12;
+        month %= 12;
+        if month < 0 {
+            month += 12;
+            year -= 1;
+        }
+        if !YEARS.contains(&year) {
+            return None;
+        }
+    }
+    let mut to_month = DAYS[month as usize];
+    if year % 4 == 0 && month > 1 {
+        to_month += 1;
+    }
+    let days = year * 365 + ((year - 1) >> 2) - 25567 + to_month;
+    let t = days.checked_add(day)?.checked_mul(24)?.checked_add(hour)?;
+    let t = t
+        .checked_mul(60)?
+        .checked_add(min)?
+        .checked_mul(60)?
+        .checked_add(sec)?;
+    (t >= 0).then_some(t)
+}
+
+/// `time([t])` and `date([format [, when]])`: engine globals, Lua 5.1's `os.time`/`os.date`
+/// hoisted. `time()` is wall-clock epoch seconds, as addons persist it across sessions, and
+/// `time(t)` the epoch seconds of a date table.
 ///
-/// Deviation: `date` formats UTC where the reference uses local time, because the tree has no
-/// timezone database.
+/// Deviation: `date` formats UTC and `time(t)` reads UTC where the reference uses local time,
+/// because the tree has no timezone database.
 fn install_time(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
+    // time([t]): now without a table, else the table's time, as 5.1's `os.time` reads it
+    // (`0x817650`). Deviation: the table is UTC, as `date` is.
     g.set(
         "time",
-        lua.create_function(|_, ()| Ok(crate::civil::unix_seconds()))?,
+        lua.create_function(|lua, t: Value| {
+            // An integer answer, nil where mktime fails: pushed as lua_pushinteger/lua_pushnil,
+            // without building a Value.
+            if matches!(t, Value::Nil) {
+                return Ok(Some(crate::civil::unix_seconds()));
+            }
+            // `luaL_checktype(L, 1, LUA_TTABLE)` (`0x81767e`): luaL's "table expected" error.
+            let Value::Table(t) = t else {
+                use super::formatted_text::{arg_error, type_name};
+                return Err(arg_error(lua, 1, "table", type_name(&t)));
+            };
+            Ok(time_of_table(lua, &t)?.map(i64::from))
+        })?,
     )?;
     g.set(
         "date",
@@ -1121,30 +1261,50 @@ const CHUNKID_KEEP: usize = 52;
 /// What `[string "…"]` costs the budget in the third `luaO_chunkid` arm.
 const STRING_CHUNK_OVERHEAD: usize = 17;
 
+/// How a frame with a name is described. `Debugstack` is 12340's: its description switch names a
+/// frame only for a `namewhat` starting with `f`, `g`, `l` or `m` (`0x817b11`, table `0x817be4`:
+/// field, for iterator, global, local, method), so an upvalue's call takes the arms below.
+/// `Stock` is stock 5.1's traceback, which names every frame with a `namewhat`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameNames {
+    Debugstack,
+    Stock,
+}
+
 /// One `debugstack` frame, `short_src ":" [currentline ":"] DESC`, the caller pushing its `\n`.
 /// DESC is `` in function `%s' `` for a named frame (``), else by `what`: `" in main
 /// chunk"` (``), `" ?"` for C or a tail call (``), or `" in function <%s:%d>"` (``).
-fn traceback_frame(d: &mlua::Debug) -> String {
-    let src = d.source();
-    let names = d.names();
+fn traceback_frame(
+    src: &mlua::DebugSource,
+    names: &mlua::DebugNames,
+    current_line: Option<usize>,
+    names_by: FrameNames,
+) -> String {
     let short = src
         .source
         .as_deref()
         .map(chunk_id)
         .or_else(|| src.short_src.as_deref().map(str::to_owned))
         .unwrap_or_else(|| "?".to_string());
-    let mut line = String::with_capacity(short.len() + 32);
+    // Room for `short` twice, as the `<%s:%d>` arm prints it again.
+    let mut line = String::with_capacity(2 * short.len() + 32);
     line.push_str(&short);
     line.push(':');
-    if let Some(n) = d.current_line() {
+    if let Some(n) = current_line {
         line.push_str(&n.to_string());
         line.push(':');
     }
     // A tail call has nothing to name it from and takes the `" ?"` arm, known by its `what` or as
     // the `(tail call)` pseudo-frame.
     let tail_call = src.what == "t" || short == "(tail call)";
+    let named = match names_by {
+        FrameNames::Stock => true,
+        FrameNames::Debugstack => names
+            .name_what
+            .is_some_and(|w| matches!(w.as_bytes().first(), Some(b'f' | b'g' | b'l' | b'm'))),
+    };
     match names.name.as_deref() {
-        Some(name) if !name.is_empty() && !tail_call => {
+        Some(name) if !name.is_empty() && !tail_call && named => {
             line.push_str(" in function `");
             line.push_str(name);
             line.push('\'');
@@ -1166,39 +1326,69 @@ fn traceback_frame(d: &mlua::Debug) -> String {
 /// rather than preceded by `"\n\t"`, so line 1 is a frame. Frames print while the level is
 /// `<= start + count1` (`jbe`); then a failed `getstack(level + count2)` probe prints that level as
 /// an ordinary frame, else `"...\n"` and the last `count2` follow. So `count1 = 1` gives two frames
-/// on a two-deep stack, not one.
-fn traceback_frames(lua: &Lua, start: usize, count1: usize, count2: usize) -> String {
-    let plumbing = &PCALL_CHUNK[1..];
+/// on a two-deep stack, not one. The levels are 12340's 32-bit ints (`0x817a44`-`0x817a68`): the
+/// sums wrap, the limit is compared unsigned, and a negative level is a lost tail call's frame, as
+/// `lua_getstack` answers one (`0x84fea2`).
+fn traceback_frames(
+    lua: &Lua,
+    start: i32,
+    count1: i32,
+    count2: i32,
+    names_by: FrameNames,
+) -> String {
+    // mlua hands `lua_getstack` its level `as c_int`, the low 32 bits: the same int.
+    let at = |level: i32| level as u32 as usize;
+    let exists = |level: i32| lua.inspect_stack(at(level), |_| ()).is_some();
+    let limit = (start as u32).wrapping_add(count1 as u32);
     let mut lines: Vec<String> = Vec::new();
+    // The last two lines' level and kind, newest first: `Some(None)` for `...`, `None` for no line.
+    // The wrapper looks back at most two lines and then the walk ends, so two slots are enough.
+    let mut shown: [Option<Option<(i32, FrameKind)>>; 2] = [None, None];
     let mut level = start;
     let mut first_part = true;
-    while lua.inspect_stack(level, |_| ()).is_some() {
-        level += 1;
-        if level > start + count1 && first_part {
+    while exists(level) {
+        level = level.wrapping_add(1);
+        if level as u32 > limit && first_part {
             first_part = false;
-            if lua.inspect_stack(level + count2, |_| ()).is_none() {
-                level -= 1; // nothing to elide: print this level after all
+            if !exists(level.wrapping_add(count2)) {
+                level = level.wrapping_sub(1); // nothing to elide: print this level after all
             } else {
                 lines.push("...".to_string());
-                while lua.inspect_stack(level + count2, |_| ()).is_some() {
-                    level += 1;
+                shown = [Some(None), shown[0]];
+                while exists(level.wrapping_add(count2)) {
+                    level = level.wrapping_add(1);
                 }
             }
             continue;
         }
-        if let Some(f) = lua.inspect_stack(level - 1, traceback_frame) {
-            // Stop before `protected_call`'s internal Lua `xpcall` wrapper so neither host
-            // tracebacks nor `debugstack` expose `handler_pcall` / `xpcall` / its thunk tail call.
-            if f.starts_with(plumbing) {
-                if lines.last().is_some_and(|l| l.ends_with("`xpcall'")) {
-                    lines.pop();
-                    if lines.last().is_some_and(|l| l == "(tail call): ?") {
+        let here = level.wrapping_sub(1);
+        if let Some((f, kind)) = lua.inspect_stack(at(here), |d| described(d, names_by)) {
+            // Stop at `protected_call`'s, `update_fire`'s and `focus_unit`'s Lua `xpcall`
+            // wrappers, which 12340 has none of: it calls a handler or chunk straight from C. So
+            // neither host tracebacks nor `debugstack` show the wrapper. Where it stands at its
+            // `xpcall`, the level right above it, that `xpcall`'s C frame, goes too, and on a
+            // thunk's path the `(tail call)` level right above that, the lost thunk. A thunk that
+            // stays a frame (one that called a C handler, or `focus_unit`'s) is reached first,
+            // and every level above it is real.
+            if let FrameKind::Wrapper(site) = kind {
+                let mut pop_if = |lv: i32, k: FrameKind| {
+                    let is = shown[0] == Some(Some((lv, k)));
+                    if is {
                         lines.pop();
+                        shown = [shown[1], None];
                     }
+                    is
+                };
+                if site != WrapperAt::Elsewhere
+                    && pop_if(here.wrapping_sub(1), FrameKind::C)
+                    && site == WrapperAt::XpcallOfThunk
+                {
+                    pop_if(here.wrapping_sub(2), FrameKind::TailCall);
                 }
                 break;
             }
             lines.push(f);
+            shown = [Some(Some((here, kind))), shown[0]];
         }
     }
     if lines.is_empty() {

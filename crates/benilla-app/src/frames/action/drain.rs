@@ -149,7 +149,6 @@ impl AttackPress<'_, '_> {
             before != Some(guid),
             seam.queued_melee.as_mut(),
             seam.auto_repeat.as_mut(),
-            &mut seam.sheath,
             &mut seam.ecs,
             &seam.net,
             sink,
@@ -249,7 +248,6 @@ impl AttackPress<'_, '_> {
             false,
             seam.queued_melee.as_mut(),
             seam.auto_repeat.as_mut(),
-            &mut seam.sheath,
             &mut seam.ecs,
             &seam.net,
             sink,
@@ -465,7 +463,12 @@ pub(crate) fn use_action(
                 "ui_action: cast {} at {:?} (selection {:?})",
                 b.action, press.at, selection.guid
             );
-            let aim = targeting.aim(tokens, &press.at, crate::frames::unit::VmUnits::of(script));
+            // A refused token casts nothing (`0x5ac04b`).
+            let Some(aim) =
+                targeting.aim(tokens, &press.at, crate::frames::unit::VmUnits::of(script))
+            else {
+                return UseOutcome::Done;
+            };
             ladder.send_spell(b.action, &targeting.context_at(aim), aim.passed());
         }
         // An item action names an entry, so the click finds a copy. A miss only logs, with no

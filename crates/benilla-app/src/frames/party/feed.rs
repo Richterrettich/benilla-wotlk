@@ -8,7 +8,7 @@ use benilla_protocol::messages::{
 };
 #[cfg(test)]
 use benilla_ui::script::UiScript;
-use benilla_ui::script::{PartyRequest, RaidMemberInfo, UnheldMember, UnitState};
+use benilla_ui::script::{GroupQuery, PartyRequest, RaidMemberInfo, UnheldMember, UnitState};
 use bevy::prelude::*;
 
 use crate::target::Selection;
@@ -116,26 +116,6 @@ fn raid_name_of(
         .map(|m| m.name.clone())
 }
 
-/// A name to the guid `CMSG_GROUP_SET_LEADER` and `CMSG_GROUP_ASSISTANT_LEADER` want (UnitPopup
-/// addresses raid rows by name), matched case-insensitively like every roster name compare.
-fn raid_guid_for_name(
-    group: &GroupState,
-    self_guid: Option<u64>,
-    names: &NameCache,
-    name: &str,
-) -> Option<u64> {
-    if let Some(g) = self_guid {
-        if names.peek(g).is_some_and(|n| n.eq_ignore_ascii_case(name)) {
-            return Some(g);
-        }
-    }
-    group
-        .members
-        .iter()
-        .find(|m| m.name.eq_ignore_ascii_case(name))
-        .map(|m| m.guid)
-}
-
 /// `GetRaidRosterInfo`'s array in [`raid_row_guids`]' order, each row built by
 /// [`raid_roster_row`]: empty outside a raid, so `GetNumRaidMembers()` answers 0 in a party.
 #[cfg(test)]
@@ -231,18 +211,26 @@ pub(super) fn raid_roster_row(
     };
     let stats = group.stats.get(&m.guid);
     let held = held(m.guid);
-    let online = held.is_some() || m.status & member_status::ONLINE != 0;
+    // With no object, online is the record's bit 0 (`0x57383d`), which each list sets for any
+    // non-zero status byte (`0x57533d`-`0x57534d`); a row with no record yet has only that.
+    let online =
+        held.is_some() || stats.map_or_else(|| m.listed_online(), PartyMemberStatsInfo::is_online);
     // Held, the level and death are the object's and the zone is our own area; else the
     // record's (`0x573690`).
     let (level, zone, dead) = match held {
         Some((level, dead)) => (level, me.and_then(|me| me.area).and_then(zone_name), dead),
         None => (
-            stats.and_then(|s| s.level).map_or(0, u32::from),
+            // An offline member's level is 0 (`0x5737a9`).
+            stats
+                .filter(|_| online)
+                .and_then(|s| s.level)
+                .map_or(0, u32::from),
             stats
                 .and_then(|s| s.zone)
                 .and_then(|z| zone_name(u32::from(z))),
-            // The record arm needs both `DEAD` and `ONLINE`: an offline dead member is nil.
-            online && m.status & member_status::DEAD != 0,
+            // Dead is the record's bits 4 and 1 together (`0x573860`-`0x57386a`): an offline
+            // dead member is nil.
+            online && stats.is_some_and(|s| s.has_status(member_status::DEAD)),
         ),
     };
     Some(row(
@@ -359,6 +347,8 @@ pub(crate) fn unheld_group_state(
     types: CreatureTypeSources<'_>,
     // `AreaTable.dbc`, for the tooltip's zone line.
     areas: Option<&benilla_formats::AreaTableCatalog>,
+    // The name record, for the race and class of a unit with no object.
+    names: &NameCache,
 ) -> Option<UnitState> {
     if let Some(m) = group.members.iter().find(|m| m.guid == guid) {
         let stats = group.stats.get(&guid);
@@ -367,8 +357,20 @@ pub(crate) fn unheld_group_state(
         s.selection_color = crate::target::selection_color_unheld(
             stats.is_some_and(|r| r.has_status(member_status::PVP)),
         );
+        // Race and class off the name record, by its sex (`UnitRace` `0x60fe37`, `UnitClass`
+        // `0x60ffb7`, the tooltip `0x6218d4`).
+        if let Some((race, class, gender)) = names.player_traits(guid) {
+            if let Some((n, f)) = crate::runtime::locale_names::race_names_of(race, Some(gender)) {
+                (s.race, s.race_file) = (Some(n.into()), Some(f.into()));
+            }
+            if let Some((n, f)) = crate::runtime::locale_names::class_names_of(class, Some(gender))
+            {
+                (s.class, s.class_file) = (Some(n.into()), Some(f.into()));
+            }
+        }
         // The zone's bare row name (`0x78ed80` with no parent).
         s.unheld_member = stats.map(|r| UnheldMember {
+            name_record: names.peek(guid).is_some(),
             zone: r
                 .zone
                 .and_then(|z| areas?.name(z.into()))
@@ -527,7 +529,7 @@ pub(crate) struct PartyDrain<'w, 's> {
     signals: Option<NonSendMut<'w, crate::ui_host::script::live::UniqueSignals>>,
     /// What `SetRaidTarget`'s refusals read off the marked unit (`0x574c0d`, `0x574c5b`).
     marked: MarkedUnit<'w, 's>,
-    /// The held players `SetLootMethod`'s looter scan walks (`0x520190`).
+    /// The held players the group verbs' name scan walks (`0x520190`).
     players: crate::target::PlayerLookup<'w, 's>,
 }
 
@@ -564,26 +566,26 @@ fn stored_loot(group: &GroupState) -> GroupLootInfo {
     })
 }
 
-/// `SetLootMethod`'s looter (`0x52dda2` -> `0x520190`, typemask `0x10`, filter mode 5 in a
-/// party, 6 in a raid), then the binding's own member test (`0x52ddb8`, `0x52ddc8`); 0 on a miss.
-fn loot_master(
+/// The group verbs' player (`0x520190`, typemask `0x10`): ourselves or a group member, 0 on a
+/// miss. Filter mode 5 (a party) and 6 (a raid) keep the same guids where the verbs pick them.
+pub(crate) fn group_player<'a>(
     group: &GroupState,
     self_guid: Option<u64>,
     names: &NameCache,
     players: &crate::target::PlayerLookup,
-    marked: &MarkedUnit,
-    master: &benilla_ui::script::LootMaster,
+    held: impl Fn(u64) -> Option<&'a ObjectStore>,
+    query: &GroupQuery,
 ) -> u64 {
     // The resolver needs our object (`0x5201b9`).
-    let (Some(me), false) = (self_guid, marked.me.is_empty()) else {
+    let Some(me) = self_guid.filter(|&g| held(g).is_some()) else {
         return 0;
     };
     let member = |g: u64| group.in_party_or_raid(Some(me), g);
-    let guid = match master.token {
+    match query.token {
         // A token's guid (`0x5201f5`): 0 is a miss (`0x520209`); a held object must be a player
         // and pass the filter (`0x52022d`, `0x520245`), an unheld one the filter past ourselves
         // (`0x52025d`), each keeping ourselves and the group alone (`0x518e40`, `0x5130d0`).
-        Some(g) => match marked.store(g) {
+        Some(g) => match held(g) {
             Some(store) => {
                 let player =
                     store.0.object_type() == Some(benilla_protocol::messages::ObjectType::Player);
@@ -596,31 +598,56 @@ fn loot_master(
             None if g != me && member(g) => g,
             None => 0,
         },
+        // An empty name with no target is a miss, not a scan (`0x60b029`, `0x520209`).
+        None if query.name.is_empty() => 0,
         // The name scan (`0x52027e`), the exact flag its compare length (`0x520293`).
         None => {
             let roster = crate::spell::group_relation::GroupRoster::of(group, Some(me));
-            let mode = if master.exact {
-                crate::target::NameMatch::ExactOnly
-            } else {
-                crate::target::NameMatch::PrefixOk
-            };
             players
                 .find_group_member(
                     names,
                     &roster,
                     me,
-                    |g| marked.store(g).is_some(),
-                    &master.name,
-                    mode,
+                    |g| held(g).is_some(),
+                    &query.name,
+                    name_match(query),
                 )
                 .unwrap_or(0)
         }
-    };
-    if member(guid) {
-        guid
-    } else {
-        0
     }
+}
+
+fn name_match(query: &GroupQuery) -> crate::target::NameMatch {
+    if query.exact {
+        crate::target::NameMatch::ExactOnly
+    } else {
+        crate::target::NameMatch::PrefixOk
+    }
+}
+
+/// The assignment verbs' second ask on a miss (`0x52e30f`, `0x52e0b2`, typemask 8, mode 0): does
+/// the argument name a held unit at all? A token naming nobody falls to the name scan.
+pub(crate) fn names_held_unit<'a>(
+    names: &NameCache,
+    players: &crate::target::PlayerLookup,
+    held: impl Fn(u64) -> Option<&'a ObjectStore>,
+    query: &GroupQuery,
+) -> bool {
+    match query.token {
+        Some(g) => held(g).is_some_and(|s| s.0.is_unit()),
+        None => players.held_unit_named(names, &query.name, name_match(query)),
+    }
+}
+
+/// `/partytest`'s member: the token's guid, else a mirror member's whole name.
+fn sandbox_guid(group: &GroupState, query: &GroupQuery) -> Option<u64> {
+    query.token.or_else(|| {
+        group
+            .members
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(&query.name))
+            .map(|m| m.guid)
+    })
 }
 
 /// One party verb's request inside its call, with the lent `World`: its send, its store and its
@@ -723,17 +750,11 @@ fn apply_party_request(In(req): In<PartyRequest>, p: PartyDrain) {
                         .send(ClientCommand::GroupUninviteGuid { guid, reason });
                 }
             }
-            PartyRequest::PromoteToLeader(unit) => {
-                // `0x573e10` resolves a player (`0x520190`, typemask player) and sends its guid.
-                if let Some(guid) = unit_guid(
-                    &group,
-                    self_guid,
-                    selection.guid,
-                    self_name.as_deref(),
-                    &unit,
-                )
-                .filter(|g| benilla_protocol::guid::is_player(*g))
-                {
+            PartyRequest::PromoteToLeader(member) => {
+                // `0x573e6b`: a miss sends nothing.
+                let held = |g| marked.store(g);
+                let guid = group_player(&group, self_guid, &names, &players, held, &member);
+                if guid != 0 {
                     let _ = commands.0.send(ClientCommand::GroupSetLeader { guid });
                 }
             }
@@ -741,7 +762,8 @@ fn apply_party_request(In(req): In<PartyRequest>, p: PartyDrain) {
                 // Master loot names its looter, refused with 0x51 on a miss (`0x52ddd5`).
                 let looter = match &master {
                     Some(m) => {
-                        let guid = loot_master(&group, self_guid, &names, &players, &marked, m);
+                        let held = |g| marked.store(g);
+                        let guid = group_player(&group, self_guid, &names, &players, held, m);
                         if guid == 0 {
                             ui_errors.line(benilla_ui::frames::action::errors::UiError::s(
                                 "ERR_TARGET_NOT_IN_GROUP_S",
@@ -879,8 +901,11 @@ fn apply_party_request(In(req): In<PartyRequest>, p: PartyDrain) {
                         .send(ClientCommand::GroupSwapSubGroup { name, other });
                 }
             }
-            PartyRequest::AssistantLeader { name, grant } => {
-                if let Some(guid) = raid_guid_for_name(&group, self_guid, &names, &name) {
+            PartyRequest::AssistantLeader { member, grant } => {
+                // `0x573f4b`, `0x57402b`: a miss sends nothing.
+                let held = |g| marked.store(g);
+                let guid = group_player(&group, self_guid, &names, &players, held, &member);
+                if guid != 0 {
                     let _ = commands
                         .0
                         .send(ClientCommand::GroupAssistantLeader { guid, grant });
@@ -1053,26 +1078,17 @@ fn apply_test_intent(
             }
             true
         }
-        PartyRequest::PromoteToLeader(unit) => {
-            if let Some(guid) = unit_guid(group, self_guid, target_guid, None, unit) {
+        PartyRequest::PromoteToLeader(member) => {
+            if let Some(guid) = sandbox_guid(group, member) {
                 let _ = group.set_party_leader(guid);
             }
             true
         }
         PartyRequest::LootMethod { method, master } => {
             // The looter by name among the mirror's members, else ourselves.
-            let looter = master.as_ref().map_or(0, |m| {
-                m.token
-                    .or_else(|| {
-                        group
-                            .members
-                            .iter()
-                            .find(|g| g.name.eq_ignore_ascii_case(&m.name))
-                            .map(|g| g.guid)
-                    })
-                    .or(self_guid)
-                    .unwrap_or(0)
-            });
+            let looter = master
+                .as_ref()
+                .map_or(0, |m| sandbox_guid(group, m).or(self_guid).unwrap_or(0));
             let stored = stored_loot(group);
             group.loot = Some(GroupLootInfo {
                 method: *method as u8,
@@ -1128,12 +1144,9 @@ fn apply_test_intent(
             }
             true
         }
-        PartyRequest::AssistantLeader { name, grant } => {
-            if let Some(m) = group
-                .members
-                .iter_mut()
-                .find(|m| m.name.eq_ignore_ascii_case(name))
-            {
+        PartyRequest::AssistantLeader { member, grant } => {
+            let guid = sandbox_guid(group, member);
+            if let Some(m) = group.members.iter_mut().find(|m| Some(m.guid) == guid) {
                 if *grant {
                     m.flags |= GROUP_MEMBER_ASSISTANT;
                 } else {
@@ -1439,24 +1452,43 @@ mod tests {
             },
         );
         let types = CreatureTypeSources::default();
-        let m = unheld_group_state(&group, MEMBER, Some("Alliance".into()), None, types, None)
-            .expect("a member");
+        let mut names = NameCache::default();
+        let m =
+            unheld_group_state(&group, MEMBER, None, None, types, None, &names).expect("a member");
+        assert_eq!((m.race, m.class), (None, None), "no name record yet");
+        assert!(!m.unheld_member.expect("a record").name_record);
+        names.insert_player(MEMBER, "Brisca".into(), Some((1, 2, 1)));
+        let m = unheld_group_state(
+            &group,
+            MEMBER,
+            Some("Alliance".into()),
+            None,
+            types,
+            None,
+            &names,
+        )
+        .expect("a member");
         assert!(m.exists && m.is_player && m.is_connected);
         assert_eq!((m.guid, m.name.as_deref()), (MEMBER, Some("Brisca")));
         assert_eq!((m.health, m.max_health, m.level), (2400, 3000, 41));
         assert_eq!(m.faction_group.as_deref(), Some("Alliance"));
-        let p = unheld_group_state(&group, PET, None, None, types, None).expect("a pet");
+        assert_eq!(
+            (m.race.as_deref(), m.class_file.as_deref()),
+            (Some("Human"), Some("PALADIN"))
+        );
+        assert!(m.unheld_member.as_ref().expect("a record").name_record);
+        let p = unheld_group_state(&group, PET, None, None, types, None, &names).expect("a pet");
         assert!(p.exists);
         assert_eq!((p.owner, p.name.as_deref()), (MEMBER, Some("Grimjaw")));
         assert_eq!((p.health, p.max_health), (70, 90));
-        assert!(unheld_group_state(&group, 0x5555, None, None, types, None).is_none());
+        assert!(unheld_group_state(&group, 0x5555, None, None, types, None, &names).is_none());
 
         // `UnitSelectionColor` off the record's PvP bit (`0x521fda`): blue, then green flagged.
         assert_eq!(m.selection_color, 0xFF00_00FF);
         group.stats.get_mut(&MEMBER).unwrap().status =
             Some((member_status::ONLINE | member_status::PVP).into());
         let flagged =
-            unheld_group_state(&group, MEMBER, None, None, types, None).expect("a member");
+            unheld_group_state(&group, MEMBER, None, None, types, None, &names).expect("a member");
         assert_eq!(flagged.selection_color, 0xFF00_FF00);
     }
 
@@ -1496,8 +1528,16 @@ mod tests {
                     },
                 );
                 let types = CreatureTypeSources::default();
-                let s = unheld_group_state(&group, MEMBER, None, None, types, Some(&areas))
-                    .expect("a member");
+                let s = unheld_group_state(
+                    &group,
+                    MEMBER,
+                    None,
+                    None,
+                    types,
+                    Some(&areas),
+                    &NameCache::default(),
+                )
+                .expect("a member");
                 assert_eq!(s.unheld_member.and_then(|m| m.zone).as_deref(), name);
             }
         }
@@ -1831,15 +1871,15 @@ mod tests {
             own_flags: 0,
             leader: 0x5E1F,
             members: vec![
-                // Alice: subgroup 2 (stored), an assistant, online and dead.
+                // Alice: subgroup 2 (stored), an assistant, online.
                 member(
                     0xA11CE,
                     "Alice",
-                    member_status::ONLINE | member_status::DEAD,
+                    member_status::ONLINE,
                     2 | GROUP_MEMBER_ASSISTANT,
                 ),
-                // Bob: subgroup 0, offline and dead, which must not set return 9.
-                member(0xB0B, "Bob", member_status::DEAD, 0),
+                // Bob: subgroup 0, offline.
+                member(0xB0B, "Bob", member_status::OFFLINE, 0),
             ],
             ..Default::default()
         }
@@ -1847,8 +1887,17 @@ mod tests {
         group.stats.insert(
             0xA11CE,
             PartyMemberStatsInfo {
+                status: Some((member_status::ONLINE | member_status::DEAD).into()),
                 level: Some(58),
                 zone: Some(1537),
+                ..Default::default()
+            },
+        );
+        // Bob's record: offline and dead, which must not set return 9.
+        group.stats.insert(
+            0xB0B,
+            PartyMemberStatsInfo {
+                status: Some(member_status::DEAD.into()),
                 ..Default::default()
             },
         );
@@ -1890,7 +1939,7 @@ mod tests {
         assert!(!roster[1].online, "offline");
         assert!(!roster[1].ninth, "0x4 without 0x1 is not the arm");
         assert_eq!(roster[1].class, None);
-        assert_eq!(roster[1].zone, None, "no stats packet, no zone");
+        assert_eq!(roster[1].zone, None, "no zone in the record");
 
         // Held, the same member answers off the object: online, its level and death, our area.
         let offline = roster[1].guid;
@@ -1915,6 +1964,78 @@ mod tests {
         // `IsRaidLeader()` still answers 1.
         group.group_type = 0;
         assert!(raid_roster(&group, Some(&me), &names, &zone, &|_| None).is_empty());
+    }
+
+    /// A member with no object reads online and dead off their record, never off the list's
+    /// status byte, of which a list keeps only whether it is non-zero (`0x573690`, `0x574f10`).
+    #[test]
+    fn an_unheld_raid_rows_online_and_dead_are_the_records() {
+        const MEMBER: u64 = 0xA11CE;
+        const ME: u64 = 0x5E1F;
+        let list = |group: &mut GroupState, status: u8| {
+            let m = GroupMemberEntry {
+                name: "Alice".into(),
+                guid: MEMBER,
+                status,
+                flags: 0,
+                roles: 0,
+            };
+            group.apply_list(GROUPTYPE_RAID, 0, vec![m], ME, None, Some(ME));
+        };
+        let stats = |group: &mut GroupState, status: u8| {
+            let info = PartyMemberStatsInfo {
+                status: Some(status.into()),
+                level: Some(58),
+                ..Default::default()
+            };
+            group.apply_stats(MEMBER, false, info);
+        };
+        let read = |group: &GroupState, held: Option<(u32, bool)>| {
+            let names = NameCache::default();
+            let row = raid_roster_row(group, None, &names, &|_| None, &|_| held, 0)
+                .expect("the member's row");
+            (row.online, row.ninth, row.level)
+        };
+        const ON: u8 = member_status::ONLINE;
+        const DEAD: u8 = member_status::DEAD;
+        let mut group = GroupState::default();
+
+        // No record yet: the row has what the list gave, any non-zero byte online.
+        list(&mut group, member_status::PVP);
+        assert_eq!(read(&group, None), (true, false, 0));
+        list(&mut group, ON | DEAD);
+        assert_eq!(read(&group, None), (true, false, 0), "the list's dead bit");
+
+        // The record's dead bit, over a list byte of online, and kept by the next list.
+        stats(&mut group, ON | DEAD);
+        list(&mut group, ON);
+        assert_eq!(read(&group, None), (true, true, 58));
+        list(&mut group, ON);
+        assert_eq!(read(&group, None), (true, true, 58), "a second list");
+
+        // The list's dead bit over a record without it.
+        stats(&mut group, ON);
+        list(&mut group, ON | DEAD);
+        assert_eq!(read(&group, None), (true, false, 58));
+
+        // PvP alone in the list's byte, a battleground's offline member: online.
+        list(&mut group, member_status::PVP);
+        assert_eq!(read(&group, None), (true, false, 58));
+
+        // Offline with the dead bit: not dead, level 0.
+        stats(&mut group, ON | DEAD);
+        list(&mut group, member_status::OFFLINE);
+        assert_eq!(read(&group, None), (false, false, 0));
+
+        // The ghost bit alone is not dead.
+        stats(&mut group, ON | member_status::GHOST);
+        assert_eq!(read(&group, None), (true, false, 58));
+
+        // Held, the object answers, whatever the record and the list say.
+        stats(&mut group, DEAD);
+        assert_eq!(read(&group, Some((71, false))), (true, false, 71));
+        stats(&mut group, ON);
+        assert_eq!(read(&group, Some((71, true))), (true, true, 71));
     }
 
     #[test]
@@ -1963,13 +2084,6 @@ mod tests {
         );
         assert_eq!(raid_name_of(&group, me, &names, 0xDEAD), None);
 
-        assert_eq!(
-            raid_guid_for_name(&group, me, &names, "alice"),
-            Some(0xA11CE)
-        );
-        assert_eq!(raid_guid_for_name(&group, me, &names, "KEL"), Some(0x5E1F));
-        assert_eq!(raid_guid_for_name(&group, me, &names, "Nobody"), None);
-
         // Outside a raid all are empty, so a raid verb in a party sends nothing.
         group.group_type = 0;
         assert!(raid_row_guids(&group, me).is_empty());
@@ -1990,10 +2104,23 @@ mod tests {
         world.init_resource::<crate::frames::chat::ChatLog>();
         let (tx, rx) = crossbeam_channel::unbounded();
         world.insert_resource(NetCommands(tx));
-        world.spawn((Guid(ME), SelfPlayer));
-        world
-            .resource_mut::<NameCache>()
-            .insert_player(ME, "Me".into(), None);
+        let me = world
+            .spawn((
+                Guid(ME),
+                SelfPlayer,
+                GlobalTransform::default(),
+                player_object(),
+            ))
+            .id();
+        let mut index = GuidIndex::default();
+        index.0.insert(ME, me);
+        world.insert_resource(index);
+        {
+            let mut names = world.resource_mut::<NameCache>();
+            names.insert_player(ME, "Me".into(), None);
+            names.insert_player(member(1), "Alice".into(), None);
+            names.insert_player(member(2), "Bob".into(), None);
+        }
         let list = ["Alice", "Bob"]
             .iter()
             .enumerate()
@@ -2119,6 +2246,202 @@ mod tests {
             )])
             .into_created(benilla_protocol::messages::ObjectType::Player),
         )
+    }
+
+    /// `0x520190` for the group verbs: every unit token, a name's start unless the exact flag is
+    /// set, the group alone; and the assignment verbs' three lines on a miss (`0x52e30f`).
+    #[test]
+    fn the_group_verbs_resolve_their_player_as_the_resolver_does() {
+        const ALICE: u64 = 0xA1;
+        const BOBBY: u64 = 0xB2;
+        const CAROL: u64 = 0xCA401;
+        const HOGGER: u64 = 0xF130_0000_6400_0001;
+        let mut world = World::new();
+        world.init_resource::<GroupState>();
+        world.init_resource::<NameCache>();
+        world.init_resource::<Selection>();
+        world.init_resource::<crate::ui_host::script::live::UiEvents>();
+        world.init_resource::<crate::frames::chat::ChatLog>();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        world.insert_resource(NetCommands(tx));
+        // Alice is held and in the party; Bobby is a member out of view; Carol and the creature
+        // Hogger are held and outside it.
+        let creature = ObjectStore(
+            benilla_protocol::messages::ObjectFields::from_pairs(&[
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x9),
+                (benilla_protocol::field::FIELD_OBJECT_ENTRY, 100),
+            ])
+            .into_created(benilla_protocol::messages::ObjectType::Unit),
+        );
+        let mut index = GuidIndex::default();
+        for (guid, x, store) in [
+            (ME, 0.0, player_object()),
+            (ALICE, 10.0, player_object()),
+            (CAROL, 5.0, player_object()),
+            (HOGGER, 8.0, creature),
+        ] {
+            let mut unit = world.spawn((Guid(guid), GlobalTransform::from_xyz(x, 0.0, 0.0), store));
+            if guid == ME {
+                unit.insert(SelfPlayer);
+            }
+            index.0.insert(guid, unit.id());
+        }
+        world.insert_resource(index);
+        world.insert_resource(benilla_session::net::SelfGuid(Some(ME)));
+        {
+            let mut names = world.resource_mut::<NameCache>();
+            for (guid, name) in [
+                (ME, "Me"),
+                (ALICE, "Alice"),
+                (BOBBY, "Bobby"),
+                (CAROL, "Carol"),
+            ] {
+                names.insert_player(guid, name.into(), None);
+            }
+            names.insert_creature(
+                100,
+                Some(crate::units::names::CreatureRecord {
+                    name: "Hogger".into(),
+                    ..Default::default()
+                }),
+            );
+        }
+        let list = [(ALICE, "Alice"), (BOBBY, "Bobby")]
+            .map(|(guid, name)| GroupMemberEntry {
+                name: name.into(),
+                guid,
+                status: member_status::ONLINE,
+                flags: 0,
+                roles: 0,
+            })
+            .to_vec();
+        {
+            let mut group = world.resource_mut::<GroupState>();
+            group.apply_list(0, 0, list, ME, None, Some(ME));
+            group.reseat_party();
+        }
+        let script = UiScript::new().unwrap();
+        script
+            .run(
+                r#"ERR_TARGET_NOT_IN_GROUP_S = "%s is not in your party."
+                   ERR_MEETING_STONE_TARGET_NOT_IN_PARTY = "outsider"
+                   ERR_GENERIC_NO_TARGET = "no target" ERR_UNIT_NOT_FOUND = "unknown"
+                   Lines = {}
+                   local f = CreateFrame("Frame")
+                   f:RegisterEvent("UI_ERROR_MESSAGE")
+                   f:SetScript("OnEvent", function(_, _, text) Lines[#Lines + 1] = text end)"#,
+            )
+            .unwrap();
+        world.insert_non_send_resource(script);
+        let run = |world: &mut World, code: &str| {
+            crate::ui_host::script::safe_world::lend(world, |s| {
+                s.run(code).unwrap();
+                s.eval::<String>("local l = table.concat(Lines, '|') Lines = {} return l")
+                    .unwrap()
+            })
+            .unwrap()
+        };
+        let sent = || rx.try_iter().map(|c| format!("{c:?}")).collect::<Vec<_>>();
+        let leader = |guid| format!("{:?}", ClientCommand::GroupSetLeader { guid });
+        let assistant =
+            |guid, grant| format!("{:?}", ClientCommand::GroupAssistantLeader { guid, grant });
+        let assign = |assignment, set, guid| {
+            format!(
+                "{:?}",
+                ClientCommand::PartyAssignment {
+                    assignment,
+                    set,
+                    guid
+                }
+            )
+        };
+
+        // A name's start, in any case; with the exact flag the whole name.
+        run(
+            &mut world,
+            "PromoteToLeader('bob') PromoteToLeader('bob', 1) PromoteToLeader('BOBBY', 1) \
+             PromoteToAssistant('al') PromoteToAssistant('al', true) \
+             DemoteAssistant('BOB') DemoteAssistant('bob', 1) \
+             SetPartyAssignment('MAINTANK', 'bob') ClearPartyAssignment('MAINASSIST', 'al')",
+        );
+        assert_eq!(
+            sent(),
+            [
+                leader(BOBBY),
+                leader(BOBBY),
+                assistant(ALICE, true),
+                assistant(BOBBY, false),
+                assign(0, true, BOBBY),
+                assign(1, false, ALICE),
+            ]
+        );
+        assert_eq!(
+            run(&mut world, "SetPartyAssignment('MAINTANK', 'bob', 1)"),
+            "unknown"
+        );
+        assert_eq!(sent(), Vec::<String>::new());
+
+        // A token for each verb, the exact flag on or off.
+        world.resource_mut::<Selection>().guid = Some(ALICE);
+        let lines = run(
+            &mut world,
+            "PromoteToLeader('party2') PromoteToAssistant('target', 1) DemoteAssistant('party1') \
+             SetPartyAssignment('MAINASSIST', 'party2', 1) ClearPartyAssignment('MAINTANK', 'target') \
+             assert(GetPartyAssignment('MAINTANK', 'party1') == nil)",
+        );
+        assert_eq!(lines, "");
+        assert_eq!(
+            sent(),
+            [
+                leader(BOBBY),
+                assistant(ALICE, true),
+                assistant(ALICE, false),
+                assign(1, true, BOBBY),
+                assign(0, false, ALICE),
+            ]
+        );
+        let lines = run(
+            &mut world,
+            "assert(select('#', GetPartyAssignment('MAINTANK', 'bob')) == 1) \
+             assert(select('#', GetPartyAssignment('MAINTANK', 'bob', 1)) == 0)",
+        );
+        assert_eq!(lines, "");
+        // 0x51, a chat line naming what was asked (`0x52ca92`).
+        let chat = |world: &World| {
+            world
+                .resource::<crate::frames::chat::ChatLog>()
+                .pending_lines()
+                .to_vec()
+        };
+        assert_eq!(chat(&world), ["bob is not in your party."]);
+
+        // An outsider: every verb misses, the assignment verbs saying the unit is not in the party.
+        world.resource_mut::<Selection>().guid = Some(CAROL);
+        let lines = run(
+            &mut world,
+            "PromoteToLeader('target') PromoteToAssistant('Carol') DemoteAssistant('') \
+             PromoteToLeader('car') \
+             SetPartyAssignment('MAINTANK', 'target') ClearPartyAssignment('MAINTANK', '') \
+             SetPartyAssignment('MAINTANK', 'car') SetPartyAssignment('MAINTANK', 'hog') \
+             SetPartyAssignment('MAINTANK', 'hog', 1) \
+             assert(GetPartyAssignment('MAINTANK', 'target') == nil)",
+        );
+        assert_eq!(lines, "outsider|outsider|outsider|outsider|unknown");
+        assert_eq!(chat(&world)[1..], ["target is not in your party."]);
+        world.resource_mut::<Selection>().guid = None;
+        let lines = run(
+            &mut world,
+            "PromoteToLeader('') PromoteToLeader('target') \
+             SetPartyAssignment('MAINTANK', 'target') ClearPartyAssignment('MAINTANK', '') \
+             SetPartyAssignment('MAINTANK', 'nobody')",
+        );
+        assert_eq!(lines, "no target|no target|unknown");
+        assert_eq!(sent(), Vec::<String>::new());
+        // A non-string name raises each verb's usage.
+        run(
+            &mut world,
+            "assert(not pcall(PromoteToAssistant)) assert(not pcall(DemoteAssistant, {}))",
+        );
     }
 
     /// `0x52dc20` and `0x52de60` inside their calls, leading a party: master loot resolves its

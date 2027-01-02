@@ -223,7 +223,7 @@ pub(crate) fn registered_rows() -> impl Iterator<Item = &'static Registered> {
 /// The rows only the Mac build of 12340 registers that its stock UI reads (`MacOptionsFrame.lua`),
 /// with the defaults of the Mac build's register sites (`0x98a498` on, the last two `0x65642b` and
 /// `0x65647c`), each with flags 0. benilla records no movie and drives no music player
-/// (`docs/DEVIATIONS.md`), so nothing but the stock window reads them.
+/// (`docs/deviations/os.md`), so nothing but the stock window reads them.
 pub(crate) const REGISTERED_MAC: &[Registered] = &[
     // "Movie width".
     same("MovieRecordingWidth", "640"),
@@ -707,11 +707,14 @@ pub(crate) const REGISTERED: &[Registered] = &[
     // registered at `0x5238a0`. With the switch on, the game UI's parent takes `uiScale`, floored
     // at 0.64 and capped at `aspect × 0.75` under 4:3 (`0x513240`); off, it takes
     // `clamp(768 / height, 0.9, 1.0)` with the same cap (`0x51fb80`). The knob is
-    // [`crate::ui_host::script::UiScaleCvar`].
+    // [`crate::ui_host::script::UiScaleSetting`].
     same("uiScale", "1.0"),
     same("useUiScale", "0"),
     // `farclip` (`0x78e400`, "350", callback `0x78d780`), validated per map (`0x780770`,
-    // [`benilla_world::view::validate_farclip`]).
+    // [`benilla_world::view::validate_farclip`]). The first run's processor speed (`0x76b404`) comes
+    // from the end of the processor's name (`0x86b600`), as in "3.60GHz", else from Windows, with
+    // room for four processors in the answer (`0x86b710`), else from the client's own timer
+    // (`0x86ae70`), which is far lower: a Ryzen 5 5600X reads as slow.
     first_run(
         "farclip",
         "777",
@@ -720,7 +723,7 @@ pub(crate) const REGISTERED: &[Registered] = &[
          `2 × idx + cpu` (`0xadbf00`) of the matched `VideoHardware.dbc` row, and the \
          fallback row a modern GPU reaches (693 on the reference install's `Logs/gx.log`, index 4) \
          gives 777 on a processor it reads as faster than 1.5 GHz and 450 on any other; benilla \
-         takes 777 on all (`docs/DEVIATIONS.md`, \"First-run view distance\")",
+         takes 777 on all (`docs/deviations/settings.md`, \"The first start\")",
     ),
     // `nearclip` (`0x78e53f`, flags 1) changes nothing: its callback (`0x78d7a0`) hands the value to
     // `0x77f490`, which stores 0.2 whatever it is given ([`benilla_world::view::NEAR_CLIP`]).

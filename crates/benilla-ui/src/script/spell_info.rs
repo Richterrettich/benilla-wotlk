@@ -9,6 +9,7 @@ use std::rc::Rc;
 use mlua::{Lua, MultiValue, Value};
 
 use super::spellbook::{book_slot, is_pet_book, spell_slot_args};
+use super::talent::TalentView;
 
 /// One spell as `GetSpellInfo` returns it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -100,8 +101,8 @@ pub trait SpellInfoSource {
         None
     }
 
-    /// The spell a talent's `rank` teaches, 0-based, and the talent's rank count.
-    fn talent_rank_spell(&self, _talent_id: u32, _rank: i32) -> Option<(u32, u32)> {
+    /// A `Talent.dbc` row of any class, as a `talent:` link reads it.
+    fn talent(&self, _talent_id: u32) -> Option<TalentView> {
         None
     }
 
@@ -214,13 +215,14 @@ fn unit_arg(lua: &Lua, args: &MultiValue) -> mlua::Result<Value> {
     })
 }
 
-/// The guid a range verb's unit argument names, `None` for a token naming nobody.
+/// The guid a range verb's unit argument names, `None` for an absent or unknown token; a known token naming nobody is the sentinel `0x60abf0` answers (`0x60b00c`, `0x60afc9`).
 pub(super) fn range_unit(lua: &Lua, unit: &Value) -> Option<u64> {
     let token = super::binding_abi::optional_string(lua, unit)?;
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model app_data");
-    model.resolve_token(&token).ok().flatten()
+    let guid = model.macro_token_guid(&token);
+    (guid != 0).then_some(guid)
 }
 
 /// A range answer as Lua reads it: 1, 0, or nil where the check does not apply.
@@ -388,7 +390,8 @@ mod tests {
         }
 
         fn spell_in_range(&self, spell_id: u32, _pet: bool, target: u64) -> Option<bool> {
-            (spell_id == 133 && target != ALLY).then_some(target == NEAR)
+            // No object for a guid it does not hold, as the walk answers none (`0x809646`).
+            (spell_id == 133 && (target == NEAR || target == FAR)).then_some(target == NEAR)
         }
     }
 

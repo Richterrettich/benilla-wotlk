@@ -166,6 +166,18 @@ pub trait LiveState {
         None
     }
 
+    /// The group member or ourselves a verb's argument finds (`0x520190`, typemask `0x10`, filter
+    /// mode 5 or 6); `None` where the view holds no units.
+    fn group_player(&self, _query: &super::GroupQuery) -> Option<Option<u64>> {
+        None
+    }
+
+    /// Whether the same argument names a held unit with no filter (typemask 8, mode 0), which the
+    /// assignment verbs ask on a miss (`0x52e30f`, `0x52e0b2`); `None` where the view holds no units.
+    fn held_unit_named(&self, _query: &super::GroupQuery) -> Option<bool> {
+        None
+    }
+
     /// The active player's guid (`0x4d3790`), `None` before our create names one.
     fn active_player(&self) -> Option<u64>;
 
@@ -1492,6 +1504,12 @@ pub trait LiveState {
         None
     }
 
+    /// The pet bar's word under the 0-based bar `slot`, index `slot - 0x78` (`0x5a81b5`): 0 with
+    /// no pet or an index past the ten; `None` without a view.
+    fn action_pet_word(&self, _slot: u32) -> Option<u32> {
+        None
+    }
+
     /// A pet-action slot's spell (`0x5a80e0`): `Some(None)` for a mode, an order or an empty word.
     fn action_pet_spell(&self, _slot: u32) -> Option<Option<u32>> {
         None
@@ -1572,19 +1590,18 @@ pub trait LiveState {
         None
     }
 
-    /// The `/castsequence` argument macro `index`'s resolve hands `QueryCastSequence` (`0x564900`),
-    /// the inner `None` for a macro without one; `None` without a view.
-    fn macro_sequence(&self, _index: u32) -> Option<Option<String>> {
+    /// Macro `index`'s leading `[...]` lines in order, up to the first read as it stands (`0x565114`); `None` without a view or a parse.
+    fn macro_option_lines(&self, _index: u32) -> Option<Vec<String>> {
         None
     }
 
-    /// Macro `index` resolved (`0x5650c0`) with `QueryCastSequence`'s `answer`: every binding by
-    /// index when its own moved, `None` otherwise.
+    /// Macro `index` resolved (`0x5650c0`) with the option scan's `pick` and `QueryCastSequence`'s `answer`: whether its binding moved, or the sequence text to answer first (`0x56522c`).
     fn macro_find(
         &mut self,
         _index: u32,
+        _pick: &super::MacroPick,
         _answer: Option<&str>,
-    ) -> Option<std::collections::HashMap<u32, super::MacroBinding>> {
+    ) -> Option<super::MacroResolve> {
         None
     }
 
@@ -2081,6 +2098,12 @@ pub trait LiveState {
     /// A player's name-cache record read with a callback: the name, or `None` with the query sent (`0x627220`).
     fn player_name_or_ask(&mut self, _guid: u64) -> Option<String> {
         None
+    }
+
+    /// Link the item tooltip `tooltip`'s callback on `guid`'s name record (`0x62cfbd`-`0x62cfc9`);
+    /// whether a name wait list took it.
+    fn wait_item_creator(&mut self, _guid: u64, _tooltip: crate::widget::FrameHandle) -> bool {
+        false
     }
 
     /// Link the achievement tooltip `tooltip`'s callback on `guid`'s name record, at the tail of every module's, once per tooltip (`0x67d84a`-`0x67d876`); whether a view took it.
@@ -2885,11 +2908,6 @@ pub trait LiveState {
     /// `CMSG_ALTER_APPEARANCE` with the four style ids, sent inside the apply's call (`0x52eda0`).
     fn send_alter_appearance(&mut self, _styles: [u32; 4]) {}
 
-    /// The shop's close (`0x52e9f0`): true when an open shop closed, for the caller to fire `BARBER_SHOP_CLOSE`.
-    fn close_barber_shop(&mut self) -> bool {
-        false
-    }
-
     /// Our race row's hair token (`0x52e6d0`); `None` with no player object or row.
     fn hair_customization(&self) -> Option<&str> {
         None
@@ -3302,6 +3320,8 @@ pub(crate) struct TestView {
     pub achievements: super::AchievementBook,
     pub player_names: std::collections::HashMap<u64, String>,
     pub name_asks: Vec<u64>,
+    /// The item tooltips waiting on a creator's name, `(guid, tooltip)`.
+    pub creator_waits: Vec<(u64, crate::widget::FrameHandle)>,
     /// The player-side reads: the combo banks, the known and default languages, the player tests
     /// (`None`: no player object), the equipped rows, the name records and the info asks made.
     pub combo_banks: Option<super::ComboBanks>,
@@ -3699,6 +3719,11 @@ impl LiveState for TestView {
 
     fn cached_player_name(&self, guid: u64) -> Option<String> {
         self.player_names.get(&guid).cloned()
+    }
+
+    fn wait_item_creator(&mut self, guid: u64, tooltip: crate::widget::FrameHandle) -> bool {
+        self.creator_waits.push((guid, tooltip));
+        true
     }
 
     fn player_name_or_ask(&mut self, guid: u64) -> Option<String> {
@@ -4340,12 +4365,6 @@ impl LiveState for TestView {
 
     fn send_alter_appearance(&mut self, styles: [u32; 4]) {
         self.barber_sent.push(styles);
-    }
-
-    fn close_barber_shop(&mut self) -> bool {
-        self.barber
-            .as_mut()
-            .is_some_and(|b| std::mem::take(&mut b.open))
     }
 
     fn hair_customization(&self) -> Option<&str> {

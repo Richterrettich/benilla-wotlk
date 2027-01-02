@@ -1482,6 +1482,7 @@ mod tests {
     fn bare_cast_ctx() -> crate::spell::cast_target::CastContext<'static> {
         crate::spell::cast_target::CastContext {
             selection_guid: None,
+            locked_guid: None,
             self_guid: Some(0x7),
             auto_self_cast: false,
             rel: crate::spell::cast_target::TargetRelations {
@@ -1494,7 +1495,6 @@ mod tests {
                 group: Default::default(),
             },
             range: crate::spell::cast_target::RangeInputs::default(),
-            main_hand_item: None,
             self_auras: None,
             self_owner_auras: None,
             target_auras: None,
@@ -1529,8 +1529,6 @@ mod tests {
         world.init_resource::<crate::spell::AutoRepeatActive>();
         world.init_resource::<crate::spell::SpellTargeting>();
         world.init_resource::<crate::spell::HeldForPick>();
-        world.init_resource::<Messages<crate::units::creature_anim::SheathRequest>>();
-        world.init_resource::<Messages<crate::player::StandStateRequest>>();
         (world, rx)
     }
 

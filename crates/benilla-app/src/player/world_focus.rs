@@ -108,6 +108,7 @@ pub(super) fn publish_view_focus(
 /// `facets_pending` is this frame's count.
 pub(super) fn release_post_snap_hold(
     mut player: ResMut<Player>,
+    deck: super::deck_model::DeckModel,
     progress: Option<Res<WorldLoadProgress>>,
     time: Res<Time>,
     clock: crate::runtime::async_clock::AsyncClock,
@@ -146,15 +147,23 @@ pub(super) fn release_post_snap_hold(
     if !player.settling {
         return;
     }
-    // The release needs the scene and its ground in, never ground contact. The timeout is a stall budget:
-    // the deadline is pushed while the resident world is still the map we left and while the
-    // stream advances, so only a stream with no progress for the whole budget times out.
+    // The release needs the scene and its ground in, and the model of the transport under the body:
+    // 12340 enters the world with every file it asked for read (`0x7bda23`). Never ground contact.
+    // The timeout is a stall budget: the deadline is pushed while the resident world is still the
+    // map we left and while the stream advances, so only a stream with no progress for the whole
+    // budget times out. With the ground in, the deck's model has that budget and no more: a moving
+    // ship keeps the stream advancing.
     let now = time.elapsed_secs();
-    if p.presentable() && !player.world_stale && focus_matches {
+    let grounded = p.presentable() && !player.world_stale && focus_matches;
+    let deck_pending = player.ride.as_ref().is_some_and(|r| deck.pending(r));
+    if grounded && !deck_pending {
         player.end_settle(true, now);
-    } else if player.world_stale || progressed {
+    } else if player.world_stale || (progressed && !grounded) {
         player.settle_deadline = now + SETTLE_TIMEOUT;
     } else if now >= player.settle_deadline {
+        if deck_pending {
+            warn!("settle: released without the model of the transport under the body");
+        }
         player.end_settle(false, now);
     }
     // The first heartbeat goes 500 ms after the release, as it does after the hold's end and after a

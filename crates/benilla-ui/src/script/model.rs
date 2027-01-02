@@ -102,6 +102,9 @@ pub(crate) struct Model {
     /// bare `&Lua`, which lets `LoadAddOn` load inside a binding.
     pub(crate) framexml_templates:
         std::cell::RefCell<std::collections::HashMap<String, crate::framexml::Element>>,
+    /// The templates an animation load holds, lowercased: the reference's per-node lock
+    /// (`0x812ce0`), which refuses a template inside its own load.
+    pub(crate) framexml_held: std::cell::RefCell<std::collections::HashSet<String>>,
     /// Cached expanded template trees keyed by `(tag, inherits)`, cleared whenever a template or
     /// font is registered so repeated `CreateFrame(..., inherits)` calls reuse one `Arc<Element>`.
     pub(crate) framexml_expanded_cache:
@@ -1224,7 +1227,7 @@ impl Model {
     /// Whether the resolver refuses `token` whatever units the host holds now: the empty token, or
     /// one no base reads and no group member's or pet's name matches. A base token the host
     /// resolves where its call takes effect, after the calls before it moved the target, so its
-    /// refusal is the host's.
+    /// refusal is the host's for `TargetUnit`; the cast verbs refuse it at the call.
     pub(crate) fn token_unknown(&self, token: &str) -> bool {
         match parse_unit_token(token) {
             UnitTokenParse::Empty => true,
@@ -1239,6 +1242,16 @@ impl Model {
     /// [`Self::resolve_token`], a token the reference refuses naming nobody.
     pub(crate) fn token_guid(&self, token: &str) -> Option<u64> {
         self.resolve_token(token).unwrap_or(None)
+    }
+
+    /// The guid a macro token stores (`0x60abf0`): nobody is `0xffffffff_fffffffe` (`0x60b00c`), `none` all ones (`0x60afc9`), an unknown or empty one 0.
+    pub(crate) fn macro_token_guid(&self, token: &str) -> u64 {
+        match self.resolve_token(token) {
+            Ok(Some(guid)) => guid,
+            Ok(None) if token.eq_ignore_ascii_case("none") => u64::MAX,
+            Ok(None) => super::focus::NOBODY,
+            Err(()) => 0,
+        }
     }
 
     /// The name a base token's unit goes by (`0x60a360`): ours from the local name buffer, any
@@ -1344,6 +1357,7 @@ impl Model {
             addons_saved_account: None,
             addons_saved_character: None,
             framexml_templates: Default::default(),
+            framexml_held: Default::default(),
             framexml_expanded_cache: Default::default(),
             framexml_debug: Default::default(),
             load_log: Default::default(),

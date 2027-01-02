@@ -9,7 +9,11 @@ use super::{
     set_max_framerate, set_smoothing, Kind, OriginPoint, Owner, LOOP_STATES, LOOP_TYPES, NONE,
     PAUSED, PENDING_FINISH, SMOOTHING,
 };
-use crate::script::object::{decode_id, frame_wrapper, id_to_lud};
+use crate::loader::anims::{
+    apply_anim_template, apply_group_template, apply_point_template, HeldTemplate,
+};
+use crate::script::object::{decode_id, frame_wrapper, id_to_lud, parent_token_base};
+use crate::script::Model;
 
 const REG_WRAPPERS: &str = "__benilla_anim_wrappers";
 const REG_SCRIPTS: &str = "__benilla_anim_scripts";
@@ -249,7 +253,71 @@ pub(super) fn usage(lua: &Lua, id: u32, text: &str) -> mlua::Error {
     mlua::Error::RuntimeError(format!("Usage: {}:{text}", name_of(lua, id)))
 }
 
-/// `Region:CreateAnimationGroup([name [, inherits]])` (`0x49e350`).
+/// What a leading `$parent` takes in a name under `owner` (`0x48b540`): the first non-empty name at
+/// or above it.
+fn owner_name_base(model: &Model, owner: Owner) -> String {
+    let frame = match owner {
+        Owner::Frame(h) => Some(h),
+        Owner::Region(r) => {
+            let name = model
+                .region_to_id
+                .get(&r)
+                .and_then(|id| model.region_name_by_id.get(id));
+            if let Some(name) = name.filter(|n| !n.is_empty()) {
+                return name.clone();
+            }
+            model.arena.region(r).map(|r| r.owner)
+        }
+    };
+    parent_token_base(model, frame)
+}
+
+/// [`owner_name_base`] under a group or an animation.
+pub(crate) fn name_base(model: &Model, id: u32) -> String {
+    let named = |name: &Option<String>| name.clone().filter(|n| !n.is_empty());
+    let anim = model.anims.anims.get(&id);
+    if let Some(name) = anim.and_then(|a| named(&a.name)) {
+        return name;
+    }
+    match model.anims.groups.get(&anim.map_or(id, |a| a.group)) {
+        Some(g) => named(&g.name).unwrap_or_else(|| owner_name_base(model, g.owner)),
+        None => crate::framexml::DEFAULT_PARENT_NAME.to_string(),
+    }
+}
+
+/// A create call's name: a string or a number, not empty, its leading `$parent` the name `base`
+/// gives (`0x48b540`).
+pub(super) fn name_arg(
+    lua: &Lua,
+    name: &Value,
+    base: impl FnOnce(&Model) -> String,
+) -> Option<String> {
+    let raw = crate::script::binding_abi::optional_string(lua, name).filter(|n| !n.is_empty())?;
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    Some(crate::framexml::resolve_name(&raw, &base(&model)))
+}
+
+/// The template a create call's `inherits` names, looked up before anything is made: only a string
+/// is read (`0x49e350`, `0x4a7e00`, `0x4a7bf0`), and a name that gives none raises, naming the receiver.
+pub(super) fn template_arg<'a>(
+    lua: &'a Lua,
+    this: &Table,
+    call: &str,
+    inherits: &Value,
+) -> mlua::Result<Option<HeldTemplate<'a>>> {
+    let Value::String(name) = inherits else {
+        return Ok(None);
+    };
+    let name = name.to_string_lossy();
+    HeldTemplate::acquire(lua, &name).map(Some).map_err(|why| {
+        let who = crate::script::object::events_regions::name_or_unnamed(this);
+        mlua::Error::RuntimeError(format!("{who}:{call}(): {why} \"{name}\""))
+    })
+}
+
+/// A new group on `owner` (`0x499eb0`), under its name.
 pub(crate) fn create_group(lua: &Lua, owner: Owner, name: Option<String>) -> mlua::Result<Table> {
     let id = crate::script::model_mut_of(lua)
         .anims
@@ -259,54 +327,69 @@ pub(crate) fn create_group(lua: &Lua, owner: Owner, name: Option<String>) -> mlu
     Ok(t)
 }
 
-/// `CreateAnimation([type [, name [, inherits]]])` (`0x4a7e00`): an unordered animation joins the
-/// last order (`0x4a7f8b`).
-pub(crate) fn create_anim(
+/// `CreateAnimation([type [, name [, inherits]]])` (`0x4a7e00`): the template loads, its `OnLoad`
+/// included, before the animation has an order or a list; one still unordered then joins the last
+/// order (`0x4a7f8b`).
+fn create_anim(
     lua: &Lua,
     group: u32,
     kind: Kind,
     name: Option<String>,
-) -> mlua::Result<(u32, Table)> {
-    let id = {
-        let mut model = crate::script::model_mut_of(lua);
-        let s = &mut model.anims;
-        let id = s.new_anim(group, kind, name.clone());
-        let max = s.max_order(group);
-        if let Some(a) = s.anims.get_mut(&id) {
+    template: Option<HeldTemplate>,
+) -> mlua::Result<Table> {
+    let (id, t) = xml_anim(lua, group, kind, name)?;
+    if let Some(template) = template {
+        apply_anim_template(lua, id, &t, &template).publish(lua);
+    }
+    let mut model = crate::script::model_mut_of(lua);
+    let s = &mut model.anims;
+    let max = s.max_order(group);
+    // An `OnLoad` that moved it to another group listed it there.
+    if let Some(a) = s.anims.get_mut(&id).filter(|a| a.group == group) {
+        if a.order == -1 {
             a.order = if (0..=99).contains(&max) { max } else { 0 };
         }
         s.notify_added(group, id);
-        id
-    };
+    }
+    drop(model);
+    Ok(t)
+}
+
+/// A new control point on `path`, unordered, published under its name.
+pub(crate) fn new_point(lua: &Lua, path: u32, name: Option<String>) -> mlua::Result<(u32, Table)> {
+    let id = crate::script::model_mut_of(lua)
+        .anims
+        .new_point(path, name.clone());
     let t = wrapper(lua, id)?;
     publish(lua, name.as_deref(), &t)?;
     Ok((id, t))
 }
 
-/// `Path:CreateControlPoint` (`0x4a7bf0`): the point, its order set, published under its name.
+/// `Path:CreateControlPoint` (`0x4a7bf0`): the point, its template loaded, then its order set.
 pub(super) fn create_point(
     lua: &Lua,
     path: u32,
+    path_table: &Table,
     name: Option<String>,
+    template: Option<HeldTemplate>,
     order: Option<i32>,
 ) -> mlua::Result<Table> {
-    let id = {
-        let mut model = crate::script::model_mut_of(lua);
-        let s = &mut model.anims;
-        let at = super::path::new_point_order(s, path, order);
-        let id = s.new_point(path, name.clone());
-        if let Some(p) = s.points.get_mut(&id) {
-            p.order = at;
-        }
-        id
-    };
-    let t = wrapper(lua, id)?;
-    publish(lua, name.as_deref(), &t)?;
+    let (id, t) = new_point(lua, path, name)?;
+    if let Some(template) = template {
+        apply_point_template(lua, path_table, id, &t, &template).publish(lua);
+    }
+    let mut model = crate::script::model_mut_of(lua);
+    let s = &mut model.anims;
+    let at = super::path::new_point_order(s, path, order);
+    if let Some(p) = s.points.get_mut(&id) {
+        p.order = at;
+    }
+    drop(model);
     Ok(t)
 }
 
-/// An XML-built animation, not yet in an order list: the animation sort places it at the group's
-/// post-load (`0x49c2a0`).
+/// A new animation, not yet in an order list: [`create_anim`] lists it, or for an XML-built one the
+/// animation sort at the group's post-load (`0x49c2a0`).
 pub(crate) fn xml_anim(
     lua: &Lua,
     group: u32,
@@ -622,12 +705,10 @@ fn install_group_methods(lua: &Lua) -> mlua::Result<Table> {
                 return Err(usage(lua, id, "SetInitialOffset(x, y)"));
             };
             let (x, y) = (x as f32, y as f32);
-            if let Some(g) = crate::script::model_mut_of(lua).anims.groups.get_mut(&id) {
-                g.initial_offset = if y * y + x * x <= 0.000_000_24 {
-                    (0.0, 0.0)
-                } else {
-                    (x, y)
-                };
+            let mut model = crate::script::model_mut_of(lua);
+            let offset = super::kept_offset(&model, x, y);
+            if let Some(g) = model.anims.groups.get_mut(&id) {
+                g.initial_offset = offset;
             }
             Ok(())
         })?,
@@ -648,7 +729,7 @@ fn install_group_methods(lua: &Lua) -> mlua::Result<Table> {
     // GetAnimations (`0x4a7b00`).
     m.set(
         "GetAnimations",
-        lua.create_function(|lua, this: Table| {
+        lua.create_function(|lua, (this, rest): (Table, MultiValue)| {
             let id = this_id(lua, &this, true)?;
             let anims = crate::script::model_mut_of(lua)
                 .anims
@@ -656,6 +737,11 @@ fn install_group_methods(lua: &Lua) -> mlua::Result<Table> {
                 .get(&id)
                 .map(|g| g.anims.clone())
                 .unwrap_or_default();
+            // `0x4a7b60`: `%s:GetAnimations(): Stack overflow` (`0x9edb00`).
+            crate::script::binding_abi::check_list(lua, 1 + rest.len(), anims.len(), || {
+                let who = crate::script::binding_abi::object_name(&this);
+                format!("{who}:GetAnimations(): Stack overflow")
+            })?;
             anims
                 .into_iter()
                 .map(|a| wrapper(lua, a).map(Value::Table))
@@ -664,18 +750,18 @@ fn install_group_methods(lua: &Lua) -> mlua::Result<Table> {
     )?;
     m.set(
         "CreateAnimation",
-        lua.create_function(|lua, (this, kind, name): (Table, Value, Value)| {
-            let id = this_id(lua, &this, true)?;
-            let kind = match &kind {
-                Value::String(s) => Kind::from_name(&s.to_str()?),
-                _ => Kind::Plain,
-            };
-            let name = match name {
-                Value::String(s) => Some(s.to_str()?.to_string()),
-                _ => None,
-            };
-            create_anim(lua, id, kind, name).map(|(_, t)| t)
-        })?,
+        lua.create_function(
+            |lua, (this, kind, name, inherits): (Table, Value, Value, Value)| {
+                let id = this_id(lua, &this, true)?;
+                let kind = match &kind {
+                    Value::String(s) => Kind::from_name(&s.to_str()?),
+                    _ => Kind::Plain,
+                };
+                let name = name_arg(lua, &name, |model| name_base(model, id));
+                let template = template_arg(lua, &this, "CreateAnimation", &inherits)?;
+                create_anim(lua, id, kind, name, template)
+            },
+        )?,
     )?;
     Ok(m)
 }
@@ -985,11 +1071,7 @@ fn install_translation(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 return Err(usage(lua, id, "SetOffset(x, y)"));
             };
             let (x, y) = (x as f32, y as f32);
-            let o = if y * y + x * x <= 0.000_000_24 {
-                (0.0, 0.0)
-            } else {
-                (x, y)
-            };
+            let o = super::kept_offset(&crate::script::model_mut_of(lua), x, y);
             with_kind(lua, &this, |k| *k = Kind::Translation(o.0, o.1))
         })?,
     )?;
@@ -1009,12 +1091,18 @@ fn install_translation(lua: &Lua, m: &Table) -> mlua::Result<()> {
 fn origin_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "SetOrigin",
-        lua.create_function(|lua, (this, p, x, y): (Table, String, Value, Value)| {
-            let point = crate::script::object::point_from_str(&p)
+        lua.create_function(|lua, (this, p, x, y): (Table, Value, Value, Value)| {
+            let id = this_id(lua, &this, false)?;
+            // `0x4a61f0`: a string and two numbers, else the usage error.
+            let (Some(p), Some(x), Some(y)) =
+                (lua.coerce_string(p)?, number(lua, x)?, number(lua, y)?)
+            else {
+                return Err(usage(lua, id, "SetOrigin(point, offsetX, offsetY)"));
+            };
+            let point = crate::script::object::point_from_str(&p.to_string_lossy())
                 .map(crate::script::object::point_name)
                 .unwrap_or("CENTER");
-            let x = crate::script::binding_abi::coerced_number(lua, Some(x)) as f32;
-            let y = crate::script::binding_abi::coerced_number(lua, Some(y)) as f32;
+            let (x, y) = (x as f32, y as f32);
             let origin = OriginPoint { point, x, y };
             with_kind(lua, &this, |k| match k {
                 Kind::Rotation(_, o) | Kind::Scale(_, _, o) => *o = origin,
@@ -1038,9 +1126,12 @@ fn origin_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
 
 fn install_rotation(lua: &Lua, m: &Table) -> mlua::Result<()> {
     origin_methods(lua, m)?;
-    let set = |to_rad: fn(f64) -> f64| {
+    let set = |to_rad: fn(f64) -> f64, signature: &'static str| {
         move |lua: &Lua, (this, v): (Table, Value)| -> mlua::Result<()> {
-            let v = crate::script::binding_abi::coerced_number(lua, Some(v));
+            let id = this_id(lua, &this, false)?;
+            let Some(v) = number(lua, v)? else {
+                return Err(usage(lua, id, signature));
+            };
             with_kind(lua, &this, |k| {
                 if let Kind::Rotation(r, _) = k {
                     *r = to_rad(v) as f32;
@@ -1056,8 +1147,15 @@ fn install_rotation(lua: &Lua, m: &Table) -> mlua::Result<()> {
             })
         }
     };
-    m.set("SetDegrees", lua.create_function(set(f64::to_radians))?)?;
-    m.set("SetRadians", lua.create_function(set(|v| v))?)?;
+    // `0x4a6340`, `0x4a6410`.
+    m.set(
+        "SetDegrees",
+        lua.create_function(set(f64::to_radians, "SetDegrees(degrees)"))?,
+    )?;
+    m.set(
+        "SetRadians",
+        lua.create_function(set(|v| v, "SetRadians(radians)"))?,
+    )?;
     m.set("GetDegrees", lua.create_function(get(f64::to_degrees))?)?;
     m.set("GetRadians", lua.create_function(get(|v| v))?)?;
     Ok(())
@@ -1068,11 +1166,14 @@ fn install_scale(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "SetScale",
         lua.create_function(|lua, (this, x, y): (Table, Value, Value)| {
-            let x = crate::script::binding_abi::coerced_number(lua, Some(x)) as f32;
-            let y = crate::script::binding_abi::coerced_number(lua, Some(y)) as f32;
+            let id = this_id(lua, &this, false)?;
+            // `0x4a6650`.
+            let (Some(x), Some(y)) = (number(lua, x)?, number(lua, y)?) else {
+                return Err(usage(lua, id, "SetScale(x, y)"));
+            };
             with_kind(lua, &this, |k| {
                 if let Kind::Scale(sx, sy, _) = k {
-                    (*sx, *sy) = (x, y);
+                    (*sx, *sy) = (super::scale_factor(x as f32), super::scale_factor(y as f32));
                 }
             })
         })?,
@@ -1101,23 +1202,38 @@ pub(in crate::script) fn install_region_verbs(
         m,
         side,
         "CreateAnimationGroup",
-        |lua, (this, name): (Table, Value)| {
+        // `CreateAnimationGroup([name [, inherits]])` (`0x49e350`): the template's `OnLoad` runs
+        // before the call returns.
+        |lua, (this, name, inherits): (Table, Value, Value)| {
             let owner = owner_of(lua, &this)?;
-            let name = match name {
-                Value::String(s) => Some(s.to_str()?.to_string()),
-                _ => None,
-            };
-            create_group(lua, owner, name)
+            let name = name_arg(lua, &name, |model| owner_name_base(model, owner));
+            let template = template_arg(lua, &this, "CreateAnimationGroup", &inherits)?;
+            let group = create_group(lua, owner, name)?;
+            if let Some(template) = template {
+                apply_group_template(lua, &this, &group, &template)?.publish(lua);
+            }
+            Ok(group)
         },
     )?;
-    set_shared(lua, m, side, "GetAnimationGroups", |lua, this: Table| {
-        let owner = owner_of(lua, &this)?;
-        let groups = crate::script::model_mut_of(lua).anims.groups_of(owner);
-        groups
-            .into_iter()
-            .map(|g| wrapper(lua, g).map(Value::Table))
-            .collect::<mlua::Result<MultiValue>>()
-    })?;
+    set_shared(
+        lua,
+        m,
+        side,
+        "GetAnimationGroups",
+        |lua, (this, rest): (Table, MultiValue)| {
+            let owner = owner_of(lua, &this)?;
+            let groups = crate::script::model_mut_of(lua).anims.groups_of(owner);
+            // `0x49e2ca`: `%s:GetAnimationGroups(): Stack overflow` (`0x9ec670`).
+            crate::script::binding_abi::check_list(lua, 1 + rest.len(), groups.len(), || {
+                let who = crate::script::binding_abi::object_name(&this);
+                format!("{who}:GetAnimationGroups(): Stack overflow")
+            })?;
+            groups
+                .into_iter()
+                .map(|g| wrapper(lua, g).map(Value::Table))
+                .collect::<mlua::Result<MultiValue>>()
+        },
+    )?;
     set_shared(lua, m, side, "StopAnimating", |lua, this: Table| {
         let owner = owner_of(lua, &this)?;
         run::stop_animating(lua, owner);

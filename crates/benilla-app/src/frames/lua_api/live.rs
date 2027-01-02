@@ -650,6 +650,14 @@ impl LiveState for LiveView<'_, '_> {
         self.unit_live.state(guid)
     }
 
+    fn group_player(&self, query: &benilla_ui::script::GroupQuery) -> Option<Option<u64>> {
+        self.party.group_player(query)
+    }
+
+    fn held_unit_named(&self, query: &benilla_ui::script::GroupQuery) -> Option<bool> {
+        self.party.held_unit_named(query)
+    }
+
     fn unit_in_my_guild(
         &self,
         arg: &str,
@@ -2449,6 +2457,10 @@ impl LiveState for LiveView<'_, '_> {
             caster_auras: me.and_then(|(e, _)| self.auras.get(e).ok()),
             operands: &operands,
             difficulty: self.spell_difficulty.index(),
+            rune_costs: self.rune_costs.as_deref().map(|c| &c.0),
+            totem_categories: self.totem_categories.as_deref().map(|c| &c.0),
+            reputations: self.reputations.as_deref(),
+            factions: self.factions.as_deref().map(|f| f.catalog()),
         };
         if inspect {
             // The inspect target's streamed unit, ahead of the pet (`0x623951`-`0x623979`); the haste and the
@@ -2754,6 +2766,10 @@ impl LiveState for LiveView<'_, '_> {
         Some(self.slot_stackable(r))
     }
 
+    fn action_pet_word(&self, slot: u32) -> Option<u32> {
+        Some(self.slot_pet_word(slot))
+    }
+
     fn action_pet_spell(&self, slot: u32) -> Option<Option<u32>> {
         let r = self.resolve_slot(slot)?;
         Some(self.slot_pet_spell(r))
@@ -2771,16 +2787,17 @@ impl LiveState for LiveView<'_, '_> {
         self.change_macros(macros, change)
     }
 
-    fn macro_sequence(&self, index: u32) -> Option<Option<String>> {
-        Some(self.bound.as_deref()?.sequence(index).map(str::to_string))
+    fn macro_option_lines(&self, index: u32) -> Option<Vec<String>> {
+        self.option_lines(index)
     }
 
     fn macro_find(
         &mut self,
         index: u32,
+        pick: &benilla_ui::script::MacroPick,
         answer: Option<&str>,
-    ) -> Option<std::collections::HashMap<u32, benilla_ui::script::MacroBinding>> {
-        self.find_macro(index, answer)
+    ) -> Option<benilla_ui::script::MacroResolve> {
+        self.find_macro(index, pick, answer)
     }
 
     fn macro_stale(&self, index: u32) -> Option<bool> {
@@ -3570,6 +3587,17 @@ impl LiveState for LiveView<'_, '_> {
 
     fn player_name_or_ask(&mut self, guid: u64) -> Option<String> {
         self.achievements.name_or_ask(guid)
+    }
+
+    fn wait_item_creator(&mut self, guid: u64, tooltip: benilla_ui::widget::FrameHandle) -> bool {
+        let Some(waits) = self.name_waits.as_deref_mut() else {
+            return false;
+        };
+        waits.wait_once(
+            crate::units::names::NameKey::Player(guid),
+            crate::units::names::NameWait::ItemTooltip(tooltip),
+        );
+        true
     }
 
     fn wait_achievement_name(
@@ -4552,10 +4580,6 @@ impl LiveState for LiveView<'_, '_> {
 
     fn send_alter_appearance(&mut self, styles: [u32; 4]) {
         self.barber.send(styles);
-    }
-
-    fn close_barber_shop(&mut self) -> bool {
-        self.barber.close()
     }
 
     fn hair_customization(&self) -> Option<&str> {

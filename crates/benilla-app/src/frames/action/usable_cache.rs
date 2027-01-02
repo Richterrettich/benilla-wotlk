@@ -292,7 +292,8 @@ pub(crate) struct Reads<'a, 'w, 's> {
     pet_bar: Option<&'a crate::frames::pet::PetBar>,
     cooldowns: &'a Cooldowns,
     me: Option<(Entity, &'a ObjectStore)>,
-    /// The current target's store, the player's own when we target ourselves (`0x80b5d0`).
+    /// The locked target's guid, 0 for none, and its store (`0x80b5d0`).
+    target_guid: u64,
     target: Option<(Entity, &'a ObjectStore)>,
     stores: &'a Query<'w, 's, &'static ObjectStore>,
     objects: &'a Objects<'w, 's>,
@@ -315,8 +316,8 @@ pub(crate) struct Reads<'a, 'w, 's> {
     place: (usable::UsablePlace, usable::UsablePlace),
     /// Our own body's swim status, which the player's walk's water legs read (`0x80bbc6`).
     swim_status: bool,
-    /// The player's and the pet's combo points on the target.
-    combo: (u8, u8),
+    /// The player's and the pet's combo banks, read for each walk's target (`0x513920`).
+    combo: Option<&'a crate::spell::ComboPoints>,
     pending: Option<&'a crate::items::pending_item_ops::PendingItemOps>,
     /// Whether we hold the client's control (`0xbcfb8c`).
     control: bool,
@@ -402,12 +403,6 @@ impl<'a, 'w, 's> Sources<'a, 'w, 's> {
             usable::UsablePlace::of(self.place, map, Some(knows_cold_weather_flying)),
             usable::UsablePlace::of(self.place, map, None),
         );
-        let combo = self.world.combo.as_deref().map_or((0, 0), |c| {
-            (
-                c.player.on(0, self.target_guid),
-                c.pet.on(0, self.target_guid),
-            )
-        });
         Some(Reads {
             spells,
             actions,
@@ -416,6 +411,7 @@ impl<'a, 'w, 's> Sources<'a, 'w, 's> {
             pet_bar: self.pet_bar,
             cooldowns,
             me,
+            target_guid: self.target_guid,
             target,
             stores: self.stores,
             objects: self.objects,
@@ -436,7 +432,7 @@ impl<'a, 'w, 's> Sources<'a, 'w, 's> {
             auto_unshift,
             place,
             swim_status: self.world.player.as_deref().is_some_and(|p| p.swim_status),
-            combo,
+            combo: self.world.combo.as_deref(),
             pending: self.pending,
             control: self.world.control.as_deref().is_none_or(|c| c.0),
             instance_type: self.world.instance_type(),
@@ -528,10 +524,27 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
         }
     }
 
-    /// The player's walk context against the locked target: every caller of `0x80b5d0` passes
-    /// target 0 (a macro's own target aside), which it reads as the locked target.
-    fn ctx<'b>(&'b self, store: &'b ObjectStore) -> usable::UsableCtx<'b> {
-        let target = self.target;
+    /// The walk's unit: `guid` when not 0 (`0x5aa1b4`-`0x5aa1c3`), else the locked target (`0x80b9b0`); no streamed object, no store.
+    fn walk_target(&self, guid: u64) -> Option<(Entity, &'a ObjectStore)> {
+        if guid == 0 {
+            return self.target;
+        }
+        let e = self.objects.entity(guid)?;
+        let stores: &'a Query<'w, 's, &'static ObjectStore> = self.stores;
+        Some((e, stores.get(e).ok()?))
+    }
+
+    /// The combo points on `target` (`0x513920`, the pet's `0x5d3520`): 0 reads the locked target.
+    fn combo_points(&self, pet: bool, target: u64) -> u8 {
+        self.combo.map_or(0, |c| {
+            let bank = if pet { c.pet } else { c.player };
+            bank.on(target, self.target_guid)
+        })
+    }
+
+    /// The player's walk context against the macro's guid when not 0, else the locked target (`0x80b5d0`).
+    fn ctx<'b>(&'b self, store: &'b ObjectStore, target_guid: u64) -> usable::UsableCtx<'b> {
+        let target = self.walk_target(target_guid);
         usable::UsableCtx {
             self_auras: self.me.and_then(|(e, _)| self.auras.get(e).ok()),
             target_auras: target.and_then(|(e, _)| self.auras.get(e).ok()),
@@ -554,7 +567,7 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
             cost: self.cost,
             predicted: self.predicted,
             runes: self.rune_check,
-            combo_points: self.combo.0,
+            combo_points: self.combo_points(false, target_guid),
             auto_unshift: self.auto_unshift,
             place: self.place.0,
             swim_status: Some(self.swim_status),
@@ -571,7 +584,7 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
             return self.spell(spell);
         }
         match self.spells.catalog.get(spell) {
-            Some(d) => self.pet_spell(spell, d),
+            Some(d) => self.pet_spell(spell, d, 0),
             None => Usable::default(),
         }
     }
@@ -581,7 +594,7 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
         let (Some((_, store)), Some(d)) = (self.me, self.spells.catalog.get(spell)) else {
             return Usable::default();
         };
-        let ctx = self.ctx(store);
+        let ctx = self.ctx(store, 0);
         Usable::of_walk(usable::spell_usable(
             spell,
             d,
@@ -659,6 +672,12 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
                 no_power: false,
             };
         }
+        // A macro slot's stored target (`0x5a9e20`, `[rec+0x578]`): 0 reads the locked target.
+        let macro_target = if button.kind == ACTION_KIND_MACRO {
+            self.bound.map_or(0, |b| b.target(button.action))
+        } else {
+            0
+        };
         let (kind, id) = match button.kind {
             ACTION_KIND_MACRO => match self.bound.and_then(|b| b.0.get(&button.action)) {
                 Some(BoundSpell::Spell(s)) => (ACTION_KIND_SPELL, *s),
@@ -666,7 +685,7 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
                 // macro's own pet flag (`0x5a8a3d`), with no record test.
                 Some(BoundSpell::PetSpell(s)) => {
                     return match self.spells.catalog.get(*s) {
-                        Some(d) => self.pet_spell(*s, d),
+                        Some(d) => self.pet_spell(*s, d, macro_target),
                         None => Usable::default(),
                     };
                 }
@@ -702,7 +721,7 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
                 Some(d) if crate::spell::owner_casts(Some(d)) => {
                     (ACTION_KIND_SPELL, entry.action())
                 }
-                Some(d) => return self.pet_spell(entry.action(), d),
+                Some(d) => return self.pet_spell(entry.action(), d, 0),
                 None => return Usable::default(),
             }
         } else {
@@ -716,7 +735,7 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
                 let Some(d) = self.spells.catalog.get(id) else {
                     return Usable::default();
                 };
-                let ctx = self.ctx(store);
+                let ctx = self.ctx(store, macro_target);
                 Usable::of_walk(usable::spell_usable(
                     id,
                     d,
@@ -769,7 +788,7 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
                 {
                     return Usable::default();
                 }
-                let ctx = self.ctx(store);
+                let ctx = self.ctx(store, macro_target);
                 Usable::of_walk(usable::item_usable(
                     id,
                     use_spell.as_ref(),
@@ -786,9 +805,8 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
         }
     }
 
-    /// The pet as caster, its own cooldowns (`0x5a8e40`), against the locked target; no pet,
-    /// unusable.
-    fn pet_spell(&self, spell: u32, d: &benilla_formats::SpellDisplay) -> Usable {
+    /// The pet as caster, its own cooldowns (`0x5a8e40`), against `target_guid` (0 the locked target, `0x513920`); no pet, unusable.
+    fn pet_spell(&self, spell: u32, d: &benilla_formats::SpellDisplay, target_guid: u64) -> Usable {
         let Some(bar) = self.pet_bar else {
             return Usable::default();
         };
@@ -799,7 +817,7 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
         else {
             return Usable::default();
         };
-        let target = self.target;
+        let target = self.walk_target(target_guid);
         let ctx = usable::UsableCtx {
             auto_self_cast: self.auto_self_cast,
             active_player: self.active_player(),
@@ -829,7 +847,7 @@ impl<'a, 'w, 's> Reads<'a, 'w, 's> {
             ignore_control: false,
             // The pet's bit is not kept: its walk passes the water legs.
             swim_status: None,
-            combo_points: self.combo.1,
+            combo_points: self.combo_points(true, target_guid),
             auto_unshift: false,
         };
         Usable::of_walk(usable::spell_usable(

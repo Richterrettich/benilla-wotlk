@@ -77,6 +77,28 @@ pub enum MacroChange {
     Deleted(u32),
 }
 
+/// One line the VM's option scan picked (`0x565100`-`0x56514d`): its index, chosen text and target guid (`0x60abf0`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacroPick {
+    /// The 0-based index among the leading `[...]` lines, `None` when no line passes with text.
+    pub line: Option<u32>,
+    /// The option scan's chosen text, what the line reads as.
+    pub text: String,
+    /// The target guid the passing group wrote to the cell (`0x5ef676`), kept across lines (`0x565381`).
+    pub target: u64,
+}
+
+/// What a Lua-side resolve (`0x5650c0`) leaves: whether its binding moved, or the sequence text to query first (`0x56522c`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MacroResolve {
+    /// The binding stayed as it was.
+    Unchanged,
+    /// The binding moved; the bar's bindings, written from the record.
+    Moved(std::collections::HashMap<u32, MacroBinding>),
+    /// The picked line is a sequence; query this text and resolve again with its answer.
+    Sequence(String),
+}
+
 /// The macro table: the account and character lists.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MacroState {
@@ -216,6 +238,42 @@ impl super::UiScript {
         query_cast_sequence(&self.lua, sequence)
     }
 
+    /// `0x5f0df0`: the chosen option's text and the guid its target token names (`0x60abf0`), `None` when its option named no group (the cell keeps its value, `0x5f0fb5`).
+    pub fn evaluate_macro_options<'a>(&self, options: &'a str) -> Option<(&'a str, Option<u64>)> {
+        let (text, cell) = super::macro_options::parse(&self.lua, options)?;
+        let written = match cell {
+            super::macro_options::ChosenTarget::Written(target) => {
+                Some(target.map_or(0, |token| self.model_ref().macro_token_guid(token)))
+            }
+            super::macro_options::ChosenTarget::Unchanged => None,
+        };
+        Some((text, written))
+    }
+
+    /// The first leading `[...]` line whose group passes with a non-empty text (`0x565100`-`0x565139`); a passing group's target stays in the cell for a later line or the no-line exit (`0x565381`).
+    pub fn pick_macro_line(&self, lines: &[String]) -> MacroPick {
+        let mut target = 0;
+        for (i, options) in lines.iter().enumerate() {
+            if let Some((text, written)) = self.evaluate_macro_options(options) {
+                if let Some(guid) = written {
+                    target = guid;
+                }
+                if !text.is_empty() {
+                    return MacroPick {
+                        line: Some(i as u32),
+                        text: text.to_string(),
+                        target,
+                    };
+                }
+            }
+        }
+        MacroPick {
+            line: None,
+            text: String::new(),
+            target,
+        }
+    }
+
     /// Whether a script changed the table since the last call, which owes the UI shutdown a save
     /// (`0x566a30`).
     pub fn take_macros_dirty(&mut self) -> bool {
@@ -242,20 +300,14 @@ impl super::UiScript {
     }
 }
 
-/// A verb's binding change at the call, before the slot signals (`0x565c40` -> `0x5650c0`).
+/// A verb's binding change (`0x565c40` -> `0x5650c0`) before the slot signals; a body set resolves right after the parse (`0x5660c7`).
 fn rebind(lua: &mlua::Lua, change: MacroChange) {
     let macros = crate::script::model_mut_of(lua).macros.clone();
     if let Some(bindings) = super::write_live(|l| l.macros_changed(&macros, change)).flatten() {
         crate::script::model_mut_of(lua).macro_bindings = bindings;
     }
-    // A sequence's resolve waits for the interface's step.
     if let MacroChange::Parsed(index) = change {
-        if matches!(
-            super::live::read_live(|l| l.macro_sequence(index)),
-            Some(Some(Some(_)))
-        ) {
-            resolve(lua, index);
-        }
+        resolve(lua, index);
     }
 }
 
@@ -273,15 +325,23 @@ fn query_cast_sequence(lua: &Lua, sequence: &str) -> Option<String> {
     Some(step.to_string_lossy())
 }
 
-/// The resolve of macro `index` (`0x5650c0`) inside a call: the sequence's step asked of the
-/// interface, then the binding stored.
+/// The resolve (`0x5650c0`) inside a call: options scanned (`0x5f0df0`), the record stored, a sequence's step asked (`0x56522c`), each read unborrowed.
 fn resolve(lua: &Lua, index: u32) {
-    let Some(sequence) = super::live::read_live(|l| l.macro_sequence(index)).flatten() else {
+    let Some(lines) = super::live::read_live(|l| l.macro_option_lines(index)).flatten() else {
         return;
     };
-    let answer = sequence.and_then(|text| query_cast_sequence(lua, &text));
-    if let Some(bindings) = super::write_live(|l| l.macro_find(index, answer.as_deref())).flatten()
-    {
+    let pick = super::UiScript::in_call(lua).pick_macro_line(&lines);
+    let find =
+        |answer: Option<&str>| super::write_live(|l| l.macro_find(index, &pick, answer)).flatten();
+    let outcome = match find(None) {
+        Some(MacroResolve::Sequence(text)) => {
+            // A failed query leaves the text as it stands (`0x5649d5`).
+            let answer = query_cast_sequence(lua, &text).unwrap_or(text);
+            find(Some(&answer))
+        }
+        other => other,
+    };
+    if let Some(MacroResolve::Moved(bindings)) = outcome {
         crate::script::model_mut_of(lua).macro_bindings = bindings;
     }
 }
@@ -334,6 +394,38 @@ fn signal_macro_slots(lua: &mlua::Lua, touched: impl Fn(u32) -> bool) {
     for action in slots {
         super::action_slots::signal(lua, action);
     }
+}
+
+/// The bar after macro `index` is deleted: each slot holding it is emptied, sent and signalled
+/// (`0x5aadd0` -> `0x5aaa90`). Our slots hold indices, so a slot with a later macro of the set is
+/// rewritten one down; 12340's ids need no such move.
+fn clear_macro_slots(lua: &mlua::Lua, index: u32) {
+    let last = if index as usize <= MAX_ACCOUNT_MACROS {
+        MAX_ACCOUNT_MACROS
+    } else {
+        MAX_MACRO_INDEX
+    } as u32;
+    let mut emptied = Vec::new();
+    {
+        let mut model = crate::script::model_mut_of(lua);
+        for action in 1..=144 {
+            let Some(w) = super::action_slots::word(&model, action).filter(|w| {
+                w.kind & 0xf0 == super::action::ACTION_KIND_MACRO
+                    && (index..=last).contains(&w.action)
+            }) else {
+                continue;
+            };
+            let to = (w.action != index).then(|| super::action_slots::Word {
+                action: w.action - 1,
+                ..w
+            });
+            // A macro's icon is read off the macro table, so the write carries none.
+            if super::action_slots::write(&mut model, action, to, None) && to.is_none() {
+                emptied.push(action);
+            }
+        }
+    }
+    super::action_slots::signal_all(lua, emptied);
 }
 
 /// `CreateMacro(name, iconIndex, body, local, perCharacter)`: the new 1-based index, or `None` on
@@ -429,8 +521,8 @@ fn edit_macro(
     Some(index)
 }
 
-/// `DeleteMacro(index)` closes the gap, as the reference's dense list does, so an action-bar
-/// button holding a higher index then shows the next macro.
+/// `DeleteMacro(index)` takes the record out of its list (`0x566d50`), so the set's later macros
+/// move down one index; [`clear_macro_slots`] then does the bar.
 fn delete_macro(model: &mut Model, index: usize) -> bool {
     let Some(at) = MacroIndex::split(index) else {
         return false;
@@ -614,13 +706,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let deleted = delete_macro(&mut crate::script::model_mut_of(lua), index);
             if deleted {
                 rebind(lua, MacroChange::Deleted(index as u32));
-                // The gap closes, so every later index of the same set names another macro now.
-                let last = if index <= MAX_ACCOUNT_MACROS {
-                    MAX_ACCOUNT_MACROS
-                } else {
-                    MAX_ACCOUNT_MACROS + MAX_CHARACTER_MACROS
-                };
-                signal_macro_slots(lua, |m| (index..=last).contains(&(m as usize)));
+                clear_macro_slots(lua, index as u32);
                 // The sort last, after the bar's slots (`0x566d50`).
                 update_macros(lua);
             }
@@ -732,8 +818,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok(MultiValue::new());
                 }
                 super::binding_abi::optional_string(lua, a.get(2).unwrap_or(&Value::Nil))
-                    .and_then(|tok| model.token_guid(&tok))
-                    .unwrap_or(0)
+                    .map_or(0, |tok| model.macro_token_guid(&tok))
             };
             let result =
                 super::write_live(|l| l.set_macro_item(index as u32, &item, target)).flatten();
@@ -771,8 +856,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     return Ok(MultiValue::new());
                 }
                 super::binding_abi::optional_string(lua, a.get(2).unwrap_or(&Value::Nil))
-                    .and_then(|tok| model.token_guid(&tok))
-                    .unwrap_or(0)
+                    .map_or(0, |tok| model.macro_token_guid(&tok))
             };
             let result =
                 super::write_live(|l| l.set_macro_spell(index as u32, &spell, target)).flatten();

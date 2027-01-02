@@ -9,20 +9,21 @@ use bevy::prelude::*;
 use benilla_protocol::messages::ACTION_KIND_MACRO;
 use benilla_protocol::ObjectFields;
 use benilla_ui::script::{
-    resolve_spell_by_name_with_pet, MacroChange, MacroState, MacroTooltip, PetBookState,
-    SpellBookState, UiScript, MAX_ACCOUNT_MACROS, MAX_MACRO_INDEX,
+    resolve_spell_by_name_with_pet, MacroChange, MacroPick, MacroResolve, MacroState, MacroTooltip,
+    PetBookState, SpellBookState, UiScript, MAX_ACCOUNT_MACROS, MAX_MACRO_INDEX,
 };
 
 use crate::frames::action::ActionSlots;
 use crate::frames::chat::commands::SlashCommands;
 use crate::items::{Items, RandomProperties};
 use benilla_session::net::NetCommands;
+use benilla_ui::frames::chat::commands::MacroCommandKind;
 use benilla_ui::frames::items::ObjectLookup;
 
-use super::run;
 use super::MacroBoundSpells;
-use benilla_ui::frames::macros::run::BoundSpell;
-use benilla_ui::frames::macros::run::{ItemAt, MacroLookups, Program};
+use benilla_ui::frames::macros::run::{
+    self, BoundSpell, ItemAt, MacroLookups, PickedLine, Program,
+};
 
 /// The backpack's first slot in the player's own run.
 const BACKPACK_FIRST: u8 = 23;
@@ -212,33 +213,211 @@ impl MacroLookups for Lookups<'_> {
     }
 }
 
-impl MacroBoundSpells {
-    /// The resolve of macro `index` (`0x5650c0`) with `answer` from `QueryCastSequence`: whether
-    /// its binding moved.
-    pub(crate) fn find(
-        &mut self,
-        index: u32,
-        answer: Option<&str>,
-        book: &SpellBookState,
-        pet: Option<&PetBookState>,
-        held: Option<&Held>,
-    ) -> bool {
-        let Some(program) = self.1.programs.get(&index) else {
-            return false;
+/// Store the record's fields (`[rec+0x564]`, `[rec+0x568]`, `[rec+0x578]`): whether it moved (`0x5653c6`-`0x5653ea`).
+fn store_binding(
+    bindings: &mut HashMap<u32, BoundSpell>,
+    targets: &mut HashMap<u32, u64>,
+    index: u32,
+    next: BoundSpell,
+    target: u64,
+) -> bool {
+    let prev = bindings.get(&index).copied();
+    let prev_target = targets.get(&index).copied().unwrap_or(0);
+    let moved = prev != Some(next) || prev_target != target;
+    if moved {
+        bindings.insert(index, next);
+        targets.insert(index, target);
+    }
+    moved
+}
+
+/// The line for the VM's scan `pick`: its index among the leading `[...]` lines; no pick reads the first line without `[`.
+fn picked_from<'a>(program: &'a Program, pick: &'a MacroPick) -> Option<PickedLine<'a>> {
+    match pick.line {
+        Some(line) => program.commands.get(line as usize).map(|c| PickedLine {
+            kind: c.kind,
+            text: pick.text.as_str(),
+        }),
+        None => program
+            .commands
+            .iter()
+            .find(|c| !c.text.starts_with('['))
+            .map(|c| PickedLine {
+                kind: c.kind,
+                text: c.text.as_str(),
+            }),
+    }
+}
+
+/// The Lua-side resolve (`0x5650c0`) from the VM's pick and answer: the sequence text to query (`0x56522c`), or whether it moved.
+pub(crate) fn resolve_lua(
+    bound: &mut MacroBoundSpells,
+    index: u32,
+    pick: &MacroPick,
+    answer: Option<&str>,
+    book: &SpellBookState,
+    pet: Option<&PetBookState>,
+    held: Option<&Held>,
+) -> MacroResolve {
+    let MacroBoundSpells(
+        bindings,
+        MacroParses {
+            programs,
+            targets,
+            item_names,
+        },
+    ) = bound;
+    let Some(program) = programs.get(&index) else {
+        return MacroResolve::Unchanged;
+    };
+    let picked = picked_from(program, pick);
+    if let Some(line) = picked {
+        if line.kind == MacroCommandKind::Sequence && answer.is_none() {
+            return MacroResolve::Sequence(line.text.to_string());
+        }
+    }
+    let mut lookups = Lookups {
+        names: item_names,
+        book,
+        pet,
+        held,
+    };
+    let next = run::resolve_line(picked, answer, &mut lookups);
+    if store_binding(bindings, targets, index, next, pick.target) {
+        MacroResolve::Moved(super::vm_bindings(bindings))
+    } else {
+        MacroResolve::Unchanged
+    }
+}
+
+thread_local! {
+    /// The lines copied out of a record so the record stays in the `World` while Lua scans (`0x5f0df0`); reused so a settled pass allocates nothing.
+    static SCAN_LINES: std::cell::RefCell<Vec<(MacroCommandKind, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Fill `scratch` with `program`'s lines, keeping each string's buffer.
+fn copy_lines(scratch: &mut Vec<(MacroCommandKind, String)>, program: &Program) {
+    for (at, command) in program.commands.iter().enumerate() {
+        match scratch.get_mut(at) {
+            Some((kind, text)) => {
+                *kind = command.kind;
+                text.clear();
+                text.push_str(&command.text);
+            }
+            None => scratch.push((command.kind, command.text.clone())),
+        }
+    }
+    scratch.truncate(program.commands.len());
+}
+
+/// Run a Lua call with the records in the `World`, as 12340 keeps them on the macro nodes through `0x5f0df0` and `0x564900`; hooks read and write them, so take them back after.
+fn with_records_live<R>(bound: &mut MacroBoundSpells, call: impl FnOnce() -> R) -> R {
+    let lent = crate::ui_host::script::safe_world::with_world(|world| {
+        world.insert_resource(std::mem::take(bound));
+    });
+    if lent.is_none() {
+        return call();
+    }
+    let out = call();
+    crate::ui_host::script::safe_world::with_world(|world| {
+        if let Some(records) = world.remove_resource::<MacroBoundSpells>() {
+            *bound = records;
+        }
+    });
+    out
+}
+
+/// Resolve `index` with the World lent: options and sequence through `script` (`0x565100`-`0x56522c`), then lookups and record (`0x56519e`-`0x5653c6`).
+fn resolve_staged(script: &mut UiScript, bound: &mut MacroBoundSpells, index: u32) -> bool {
+    let mut scratch = SCAN_LINES.with(|lines| std::mem::take(&mut *lines.borrow_mut()));
+    let moved = resolve_staged_with(script, bound, index, &mut scratch);
+    SCAN_LINES.with(|lines| *lines.borrow_mut() = scratch);
+    moved
+}
+
+/// `resolve_staged` over `scratch`, which holds the record's lines copied out so the record can stay in the `World` during Lua.
+fn resolve_staged_with(
+    script: &mut UiScript,
+    bound: &mut MacroBoundSpells,
+    index: u32,
+    scratch: &mut Vec<(MacroCommandKind, String)>,
+) -> bool {
+    let Some(program) = bound.1.programs.get(&index) else {
+        return false;
+    };
+    copy_lines(scratch, program);
+    let pick = run::pick_line(
+        scratch.iter().map(|(kind, text)| (*kind, text.as_str())),
+        |options| with_records_live(bound, || script.evaluate_macro_options(options)),
+    );
+    let answer = run::sequence_text(pick.line)
+        .map(|text| with_records_live(bound, || script.query_cast_sequence(text)));
+    // A failed query leaves the sequence text as it stands (`0x5649d5`).
+    let answer_text = match answer {
+        Some(Some(step)) => Some(step),
+        Some(None) => pick.line.map(|line| line.text.to_string()),
+        None => None,
+    };
+    let resolved = crate::ui_host::script::safe_world::with_world(|world| {
+        let book = world.get_resource::<crate::frames::spellbook::SpellBook>()?;
+        let pet = world
+            .get_resource::<crate::frames::pet::PetBar>()
+            .zip(world.get_resource::<crate::frames::action::Spells>())
+            .map(|(bar, spells)| crate::frames::pet_book::named_slots(bar, spells));
+        let objects = crate::frames::items::WorldObjects(world);
+        let me = world
+            .get_resource::<benilla_session::net::SelfGuid>()
+            .and_then(|s| s.0)
+            .and_then(|guid| objects.object(guid));
+        let held = match (
+            me,
+            world.get_resource::<Items>(),
+            world.get_resource::<NetCommands>(),
+        ) {
+            (Some(me), Some(items), Some(commands)) => Some(Held {
+                me,
+                objects: &objects,
+                items,
+                commands,
+                props: world.get_resource::<RandomProperties>(),
+            }),
+            _ => None,
         };
         let mut lookups = Lookups {
-            names: &self.1.item_names,
-            book,
-            pet,
-            held,
+            names: &bound.1.item_names,
+            book: &book.live.book,
+            pet: pet.as_ref(),
+            held: held.as_ref(),
         };
-        let now = benilla_ui::frames::macros::run::resolve(program, answer, &mut lookups);
-        self.0.insert(index, now) != Some(now)
+        Some(run::resolve_line(
+            pick.line,
+            answer_text.as_deref(),
+            &mut lookups,
+        ))
+    });
+    let Some(next) = resolved.flatten() else {
+        return false;
+    };
+    store_binding(&mut bound.0, &mut bound.1.targets, index, next, pick.target)
+}
+
+impl MacroBoundSpells {
+    /// The leading `[...]` lines of macro `index`'s parse (`0x565114`), in order.
+    pub(crate) fn option_lines(&self, index: u32) -> Option<Vec<String>> {
+        Some(
+            self.1
+                .programs
+                .get(&index)?
+                .leading_option_lines()
+                .map(str::to_string)
+                .collect(),
+        )
     }
 
-    /// The `/castsequence` argument macro `index`'s resolve queries, `None` for no sequence.
-    pub(crate) fn sequence(&self, index: u32) -> Option<&str> {
-        self.1.programs.get(&index)?.sequence()
+    /// Macro `index`'s target guid (`[rec+0x578]`), 0 for none.
+    pub(crate) fn target(&self, index: u32) -> u64 {
+        self.1.targets.get(&index).copied().unwrap_or(0)
     }
 
     /// Whether macro `index` is dynamic (`[rec+0x574]`).
@@ -246,15 +425,13 @@ impl MacroBoundSpells {
         self.1.programs.get(&index).is_some_and(|p| p.dynamic)
     }
 
-    /// What macro `index`'s action tooltip shows (`0x630d20`). An option group is not evaluated, so
-    /// a line it opens shows the name, as 12340 does when no group passes.
+    /// What macro `index`'s action tooltip shows (`0x630d20`): the record's item and spell.
     pub(crate) fn tooltip(&self, index: u32) -> MacroTooltip {
         let Some(program) = self.1.programs.get(&index) else {
             return MacroTooltip::default();
         };
         let (item, spell) = match self.0.get(&index).copied().unwrap_or_default() {
             BoundSpell::None => (0, 0),
-            BoundSpell::Unresolved if program.opens_with_group() => (0, 0),
             BoundSpell::Unresolved => (0, -1),
             BoundSpell::Spell(id) | BoundSpell::PetSpell(id) => (0, id as i32),
             BoundSpell::Item(id) => (id, 0),
@@ -328,7 +505,9 @@ impl MacroBoundSpells {
 
     /// Parse macro `index`'s body into its record (`0x565c40`), unresolved.
     fn parse(&mut self, table: &SlashCommands, index: u32, body: &str) {
-        self.1.programs.insert(index, run::parse(table, body));
+        self.1
+            .programs
+            .insert(index, super::run::parse(table, body));
     }
 
     fn remove(&mut self, index: u32) -> (Option<BoundSpell>, Option<Program>, Option<u64>) {
@@ -340,15 +519,10 @@ impl MacroBoundSpells {
     }
 }
 
-/// A macro verb's change: a body set is parsed and resolved (`0x565c40` -> `0x5650c0`), a delete
-/// shifts its set's later records (`0x566d50`). A sequence's resolve is the VM's to finish, with
-/// `QueryCastSequence`'s answer.
+/// A macro verb's change: a body set parses (`0x565c40`), its resolve following (`0x5660c7`); a delete shifts later records (`0x566d50`).
 pub(crate) fn apply_change(
     table: &SlashCommands,
     macros: &MacroState,
-    book: &SpellBookState,
-    pet: Option<&PetBookState>,
-    held: Option<&Held>,
     bound: &mut MacroBoundSpells,
     change: MacroChange,
 ) {
@@ -356,9 +530,6 @@ pub(crate) fn apply_change(
         MacroChange::Parsed(index) => match macros.get(index as usize) {
             Some(m) => {
                 bound.parse(table, index, &m.body);
-                if bound.sequence(index).is_none() {
-                    bound.find(index, None, book, pet, held);
-                }
             }
             None => {
                 bound.remove(index);
@@ -387,58 +558,14 @@ pub(crate) fn apply_change(
     }
 }
 
-/// The resolve of macro `index` from a handler or a frame, `script` asked for a sequence's step:
-/// whether its binding moved.
+/// The resolve from a handler or a frame with the World lent: options and sequence through `script`, then the lookups; whether moved.
 fn find(world: &mut World, script: &mut UiScript, index: u32) -> bool {
-    let Some(sequence) = world
-        .get_resource::<MacroBoundSpells>()
-        .map(|b| b.sequence(index).map(str::to_string))
-    else {
-        return false;
-    };
-    let answer = sequence.and_then(|text| {
-        crate::ui_host::script::live::lend_world(world, script, |script| {
-            script.query_cast_sequence(&text)
-        })
-    });
     let Some(mut bound) = world.remove_resource::<MacroBoundSpells>() else {
         return false;
     };
-    let moved = match world.get_resource::<crate::frames::spellbook::SpellBook>() {
-        Some(book) => {
-            let pet = world
-                .get_resource::<crate::frames::pet::PetBar>()
-                .zip(world.get_resource::<crate::frames::action::Spells>())
-                .map(|(bar, spells)| crate::frames::pet_book::named_slots(bar, spells));
-            let objects = crate::frames::items::WorldObjects(world);
-            let me = world
-                .get_resource::<benilla_session::net::SelfGuid>()
-                .and_then(|s| s.0)
-                .and_then(|guid| objects.object(guid));
-            let held = match (
-                me,
-                world.get_resource::<Items>(),
-                world.get_resource::<NetCommands>(),
-            ) {
-                (Some(me), Some(items), Some(commands)) => Some(Held {
-                    me,
-                    objects: &objects,
-                    items,
-                    commands,
-                    props: world.get_resource::<RandomProperties>(),
-                }),
-                _ => None,
-            };
-            bound.find(
-                index,
-                answer.as_deref(),
-                &book.live.book,
-                pet.as_ref(),
-                held.as_ref(),
-            )
-        }
-        None => false,
-    };
+    let moved = crate::ui_host::script::live::lend_world(world, script, |script| {
+        resolve_staged(script, &mut bound, index)
+    });
     world.insert_resource(bound);
     moved
 }
@@ -592,8 +719,7 @@ pub(crate) fn dynamic_on_bar(
         .any(|b| b.kind == ACTION_KIND_MACRO && bound.is_dynamic(b.action))
 }
 
-/// The dynamic macros' pass, in the UI's idle (`0x52b22e` -> `0x566660`): each dynamic macro on the
-/// bar resolved again, and one that moved updates its slots.
+/// The dynamic macros' pass (`0x52b22e` -> `0x566660`): the World lent once, each condition read live, a moved macro updating its slots.
 pub(crate) fn update_dynamic(world: &mut World) {
     let (Some(bar), Some(bound)) = (
         world.get_resource::<ActionSlots>(),
@@ -605,16 +731,37 @@ pub(crate) fn update_dynamic(world: &mut World) {
         .into_iter()
         .filter(|&i| bound.is_dynamic(i))
         .collect();
+    if dynamic.is_empty() {
+        return;
+    }
     let Some(mut script) = vm(world) else {
         return;
     };
-    let mut any = false;
-    for index in dynamic {
-        if find(world, &mut script, index) {
-            macro_moved(world, index);
-            any = true;
+    let Some(mut bound) = world.remove_resource::<MacroBoundSpells>() else {
+        return;
+    };
+    let any = crate::ui_host::script::live::lend_world(world, &mut script, |script| {
+        let mut any = false;
+        for index in dynamic {
+            // A handler the earlier macro's signal ran may have unlinked this one (`0x5673fd`-`0x567407`); 12340 walks the live list (`0x566692`-`0x566698`).
+            if !bound.is_dynamic(index) {
+                continue;
+            }
+            if resolve_staged(script, &mut bound, index) {
+                // The signal's handlers read the records, so the World holds them again.
+                crate::ui_host::script::safe_world::with_world(|world| {
+                    world.insert_resource(std::mem::take(&mut bound));
+                    macro_moved(world, index);
+                    bound = world
+                        .remove_resource::<MacroBoundSpells>()
+                        .unwrap_or_default();
+                });
+                any = true;
+            }
         }
-    }
+        any
+    });
+    world.insert_resource(bound);
     if any {
         crate::ui_host::script::live::fire_handler_events(world);
     }

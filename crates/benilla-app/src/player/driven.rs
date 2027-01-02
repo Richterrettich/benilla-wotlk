@@ -60,7 +60,8 @@ pub(super) struct Deck {
     /// Its yaw as the deck carry reads it.
     pub(super) yaw: f32,
     pub(super) matrix: Matrix,
-    /// Its hull, deck-local, which `0x74b5e0` tests; `None` for one whose model is not read.
+    /// Its hull, deck-local, which `0x74b5e0` tests; `None` for one whose model is not read, which
+    /// holds every rider.
     pub(super) hull: Option<crate::game_world::transport::TransportHull>,
 }
 
@@ -813,9 +814,9 @@ pub(crate) fn matrix_yaw(m: &Matrix) -> f32 {
 
 impl Unit for PlayerUnit<'_> {
     /// `0x6ec7b0`: leaving is refused while the body stands inside its transport's hull
-    /// (`0x74b5e0`), which one not read has not; a facet of a transport boards it, any other leaves
-    /// (`0x6f0c70`), the position carried between the two frames, and a swim stopped on boarding
-    /// ([`board_stops_swim`]).
+    /// (`0x74b5e0`), and while that transport's model is not read (`0x70b36a`); a facet of a
+    /// transport boards it, any other leaves (`0x6f0c70`), the position carried between the two
+    /// frames, and a swim stopped on boarding ([`board_stops_swim`]).
     fn set_transport(&mut self, b: &mut MoveBlock, id: u64) -> bool {
         let target = if self.deck(id).is_some() { id } else { 0 };
         if target == b.transport {
@@ -824,7 +825,7 @@ impl Unit for PlayerUnit<'_> {
         if target == 0 {
             if let Some(d) = self.deck(b.transport) {
                 let p = b.position;
-                let kept = d.hull.as_ref().is_some_and(|h| h.contains([p.x, p.y, p.z]));
+                let kept = d.hull.as_ref().is_none_or(|h| h.contains([p.x, p.y, p.z]));
                 if kept {
                     return false;
                 }
@@ -2660,7 +2661,8 @@ mod tests {
             entity: Entity::PLACEHOLDER,
             yaw: 0.0,
             matrix: deck_matrix(&Transform::default()),
-            hull: None,
+            // A hull the swimmer at the origin is over, so that leaving it is taken.
+            hull: Some(TransportHull::Planes(vec![[0.0, 0.0, 1.0, 1.0]].into())),
         }];
         let swimmer = |extra: u32, flags2: u16| {
             let mut b = MoveBlock {
@@ -2900,7 +2902,7 @@ mod tests {
     }
 
     /// Leaving is refused inside the WMO's hull and taken outside it; a hull with no planes holds
-    /// every point (`0x7aea10`), and one not read lets the body go.
+    /// every point (`0x7aea10`), as one not read does (`0x70b360`).
     #[test]
     fn the_hull_holds_a_rider_aboard() {
         let cube = vec![
@@ -2917,7 +2919,9 @@ mod tests {
         assert!(kept(hull(cube.clone()), inside));
         assert!(!kept(hull(cube), outside));
         assert!(kept(hull(Vec::new()), outside));
-        assert!(!kept(None, inside));
+        // One not read holds everything too (`0x70b360`).
+        assert!(kept(None, inside));
+        assert!(kept(None, outside));
     }
 
     /// An M2 car holds a rider in its collision box and up to 1.654 yd over it (`0x77ffb0`), not

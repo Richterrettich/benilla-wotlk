@@ -213,6 +213,13 @@ impl FacetMap {
         hull.then(|| l.doodad.is_some() || l.collision.is_some())
     }
 
+    /// Whether the map holds the game object `guid` with its model read: a WMO's def, or an M2's
+    /// collision.
+    pub fn holds_object_model(&self, guid: u64) -> bool {
+        let m2 = |&i: &usize| self.objects.list[i].model.is_some();
+        self.holds_wmo_object(guid) || self.objects.by_guid.get(&guid).is_some_and(m2)
+    }
+
     /// Links every object afresh, in the order they came.
     pub(super) fn relink_all(&mut self) {
         self.objects.stale = false;
