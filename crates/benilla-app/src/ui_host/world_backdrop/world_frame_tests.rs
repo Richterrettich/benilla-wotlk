@@ -738,8 +738,24 @@ fn an_overlay_off_the_rect_is_its_callers_to_refuse() {
     let above = off_camera(&mut rig, 0.0, 14.0, 12.0);
     number(&mut rig, above);
     rig.run(1);
-    let number = drawn(&rig, NUMBERS).expect("a number above the rect");
-    assert!(number.max.y < 180.0, "{number:?}, over the rect's top");
+    // Its start is lowered into the view (`0x7e5e4e`).
+    let lowered = drawn(&rig, NUMBERS).expect("a number of a unit above the rect");
+    assert!(lowered.min.y > 180.0, "{lowered:?}, under the rect's top");
+}
+
+/// A number under the rect's bottom edge is no miss of its callers': it is drawn past the rect
+/// (`0x7e7292`-`0x7e72ea`).
+#[test]
+fn a_number_under_the_rect_is_drawn_past_it() {
+    let Some(mut rig) = in_world() else {
+        return;
+    };
+    place(&mut rig, 0.0, 0.0, 1.0, 0.75);
+    let below = off_camera(&mut rig, 0.0, -14.0, 12.0);
+    number(&mut rig, below);
+    rig.run(1);
+    let number = drawn(&rig, NUMBERS).expect("a number under the rect");
+    assert!(number.min.y > 540.0, "{number:?}, under the rect's bottom");
 }
 
 /// A world frame whose anchors give it no rect draws the world in its last one, and refuses every

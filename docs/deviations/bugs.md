@@ -635,6 +635,14 @@ means and records the difference here.
   column down the rect's middle.
 - **benilla:** drops a number whose rect draws no world, as one off its sides.
 
+## World text: a camera that boards or leaves a transport
+
+- **12340:** A floating number made while the camera holds a transport keeps its point in that
+  transport's space (`0x7e5ea1`-`0x7e5f03`), and nothing on the number says so. Each frame reads the
+  point through the transport the camera holds by then (`0x7e7135`-`0x7e719c`), so a number that is
+  up while the camera boards or leaves one is drawn from a point in the wrong space.
+- **benilla:** drops such a number.
+
 ## Scene cull: a moved building past the last bucket
 
 - **12340:** Outdoors the render puts each moved building's exterior groups into the distance buckets

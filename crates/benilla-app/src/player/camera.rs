@@ -1005,6 +1005,19 @@ impl CameraControl {
         arm.map_or(self.distance, |a| a.min(self.distance)) < FIRST_PERSON_DISTANCE
     }
 
+    /// The guid the camera holds as its transport (`[cam+0xa0]`), 0 for none.
+    pub(crate) fn held_transport(&self) -> u64 {
+        self.held_transport.guid()
+    }
+
+    /// A rig holding `guid` as its transport, for a test of what reads it.
+    #[cfg(test)]
+    pub(crate) fn holding_for_test(guid: u64) -> Self {
+        let mut rig = Self::default();
+        rig.held_transport.set_guid_for_test(guid);
+        rig
+    }
+
     /// A rig at zoom `distance`, for a test of what reads it.
     #[cfg(test)]
     pub(crate) fn at_distance_for_test(distance: f32) -> Self {
