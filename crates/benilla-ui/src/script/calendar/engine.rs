@@ -850,7 +850,8 @@ impl CalendarModel {
                 if !hit {
                     continue;
                 }
-                if (s.kind as i32) < 0 {
+                // A lockout's difficulty must match too (`0x5b90e9`); a reset's map is enough.
+                if s.kind & kind::RAID_LOCKOUT != 0 {
                     hit = s.end == e.end;
                 }
             }
