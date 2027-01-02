@@ -336,6 +336,38 @@ fn signal_macro_slots(lua: &mlua::Lua, touched: impl Fn(u32) -> bool) {
     }
 }
 
+/// The bar after macro `index` is deleted: each slot holding it is emptied, sent and signalled
+/// (`0x5aadd0` -> `0x5aaa90`). Our slots hold indices, so a slot with a later macro of the set is
+/// rewritten one down; 12340's ids need no such move.
+fn clear_macro_slots(lua: &mlua::Lua, index: u32) {
+    let last = if index as usize <= MAX_ACCOUNT_MACROS {
+        MAX_ACCOUNT_MACROS
+    } else {
+        MAX_MACRO_INDEX
+    } as u32;
+    let mut emptied = Vec::new();
+    {
+        let mut model = crate::script::model_mut_of(lua);
+        for action in 1..=144 {
+            let Some(w) = super::action_slots::word(&model, action).filter(|w| {
+                w.kind & 0xf0 == super::action::ACTION_KIND_MACRO
+                    && (index..=last).contains(&w.action)
+            }) else {
+                continue;
+            };
+            let to = (w.action != index).then(|| super::action_slots::Word {
+                action: w.action - 1,
+                ..w
+            });
+            // A macro's icon is read off the macro table, so the write carries none.
+            if super::action_slots::write(&mut model, action, to, None) && to.is_none() {
+                emptied.push(action);
+            }
+        }
+    }
+    super::action_slots::signal_all(lua, emptied);
+}
+
 /// `CreateMacro(name, iconIndex, body, local, perCharacter)`: the new 1-based index, or `None` on
 /// the two failures the client logs, an empty name and a full tab.
 fn create_macro(
@@ -429,8 +461,8 @@ fn edit_macro(
     Some(index)
 }
 
-/// `DeleteMacro(index)` closes the gap, as the reference's dense list does, so an action-bar
-/// button holding a higher index then shows the next macro.
+/// `DeleteMacro(index)` takes the record out of its list (`0x566d50`), so the set's later macros
+/// move down one index; [`clear_macro_slots`] then does the bar.
 fn delete_macro(model: &mut Model, index: usize) -> bool {
     let Some(at) = MacroIndex::split(index) else {
         return false;
@@ -614,13 +646,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let deleted = delete_macro(&mut crate::script::model_mut_of(lua), index);
             if deleted {
                 rebind(lua, MacroChange::Deleted(index as u32));
-                // The gap closes, so every later index of the same set names another macro now.
-                let last = if index <= MAX_ACCOUNT_MACROS {
-                    MAX_ACCOUNT_MACROS
-                } else {
-                    MAX_ACCOUNT_MACROS + MAX_CHARACTER_MACROS
-                };
-                signal_macro_slots(lua, |m| (index..=last).contains(&(m as usize)));
+                clear_macro_slots(lua, index as u32);
                 // The sort last, after the bar's slots (`0x566d50`).
                 update_macros(lua);
             }

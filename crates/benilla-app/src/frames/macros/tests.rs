@@ -533,6 +533,130 @@ fn a_delete_shifts_the_later_bindings() {
     );
 }
 
+/// A macro world whose bar holds `held` as (slot, macro index), with the wire to read.
+fn delete_world(
+    held: &[(u8, u32)],
+) -> (
+    bevy::prelude::World,
+    crossbeam_channel::Receiver<benilla_session::net::ClientCommand>,
+) {
+    use benilla_protocol::messages::{ActionButton, ACTION_KIND_MACRO};
+    let mut world = macro_world(MacroState {
+        account: ["A", "B", "C"]
+            .map(|n| macro_view(n, &format!("/say {n}")))
+            .into(),
+        character: ["D", "E"]
+            .map(|n| macro_view(n, &format!("/say {n}")))
+            .into(),
+    });
+    let mut bar = world.resource_mut::<crate::frames::action::ActionSlots>();
+    bar.buttons = held
+        .iter()
+        .map(|&(slot, action)| {
+            let button = ActionButton {
+                slot,
+                action,
+                kind: ACTION_KIND_MACRO,
+            };
+            (slot, button)
+        })
+        .collect();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    world.insert_resource(benilla_session::net::NetCommands(tx));
+    world
+        .non_send_resource::<UiScript>()
+        .run(
+            "SEEN = {}
+             local f = CreateFrame('Frame')
+             f:RegisterEvent('ACTIONBAR_SLOT_CHANGED')
+             f:RegisterEvent('UPDATE_MACROS')
+             f:SetScript('OnEvent', function(_, e, slot)
+               SEEN[#SEEN + 1] = slot and tostring(slot) or e
+             end)",
+        )
+        .unwrap();
+    (world, rx)
+}
+
+/// The (slot, word) of each `CMSG_SET_ACTION_BUTTON` queued.
+fn sent(rx: &crossbeam_channel::Receiver<benilla_session::net::ClientCommand>) -> Vec<(u8, u32)> {
+    rx.try_iter()
+        .filter_map(|c| match c {
+            benilla_session::net::ClientCommand::SetActionButton { button, packed } => {
+                Some((button, packed))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The body each held slot's button runs, as `slot:body`, by the 1-based slot.
+fn bodies(s: &UiScript) -> String {
+    s.eval(
+        "local out = {}
+         for slot = 1, 144 do
+           local kind, index = GetActionInfo(slot)
+           if kind == 'macro' then out[#out + 1] = slot .. ':' .. GetMacroBody(index) end
+         end
+         return table.concat(out, ',')",
+    )
+    .unwrap()
+}
+
+/// A delete empties each slot holding the macro, sent and signalled before `UPDATE_MACROS`
+/// (`0x566d50` -> `0x5aadd0`), and every other button keeps its macro, a later one's word moved
+/// down one with its index.
+#[test]
+fn a_delete_empties_its_slots_and_the_others_keep_their_macros() {
+    let (mut world, rx) = delete_world(&[(0, 1), (1, 2), (2, 3), (3, 4 + 33), (80, 2), (81, 38)]);
+    crate::ui_host::script::live::with_live_world(&mut world, |s| {
+        s.run("DeleteMacro(2)").unwrap();
+        assert_eq!(
+            bodies(s),
+            "1:/say A,3:/say C,4:/say D,82:/say E",
+            "the emptied slots hold nothing; the character set's are untouched"
+        );
+        assert_eq!(
+            s.eval::<String>("return table.concat(SEEN, ',')").unwrap(),
+            "2,81,UPDATE_MACROS"
+        );
+    })
+    .expect("a VM");
+    assert_eq!(sent(&rx), [(1, 0), (2, 0x4000_0002), (80, 0)]);
+
+    // The character set moves within itself.
+    crate::ui_host::script::live::with_live_world(&mut world, |s| {
+        s.run("SEEN = {} DeleteMacro(37)").unwrap();
+        assert_eq!(bodies(s), "1:/say A,3:/say C,82:/say E");
+        assert_eq!(
+            s.eval::<String>("return table.concat(SEEN, ',')").unwrap(),
+            "4,UPDATE_MACROS"
+        );
+    })
+    .expect("a VM");
+    assert_eq!(sent(&rx), [(3, 0), (81, 0x4000_0025)]);
+}
+
+/// A locked bar refuses the delete's writes (`0x5aaac2`): the slots stay and nothing is sent.
+#[test]
+fn a_delete_leaves_a_locked_bar() {
+    let (mut world, rx) = delete_world(&[(0, 2), (1, 3)]);
+    world
+        .resource_mut::<crate::frames::action::ActionSlots>()
+        .locked = true;
+    crate::ui_host::script::live::with_live_world(&mut world, |s| {
+        s.run("DeleteMacro(2)").unwrap();
+        assert_eq!(
+            s.eval::<String>("return table.concat(SEEN, ',')").unwrap(),
+            "UPDATE_MACROS"
+        );
+    })
+    .expect("a VM");
+    assert!(sent(&rx).is_empty());
+    let bar = world.resource::<crate::frames::action::ActionSlots>();
+    assert_eq!((bar.buttons[&0].action, bar.buttons[&1].action), (2, 3));
+}
+
 /// An edit binds its macro's spell inside its call, before its slot signal (`0x565c40`, `0x566d38`).
 #[test]
 fn an_edit_binds_its_macro_inside_the_call() {
