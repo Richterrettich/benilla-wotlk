@@ -540,7 +540,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     // GetMerchantItemCostItem(index, itemIndex) (`0x584820`): the itemIndex-th required item as
     // texture, count and link; its count alone after a nil while its template is in flight, and
-    // `nil, 0` for any miss.
+    // `nil, 0` for any miss. The in-flight read leaves a callback that fires `MERCHANT_UPDATE`
+    // (`0x58490a` -> `0x5840b0`).
     g.set(
         "GetMerchantItemCostItem",
         lua.create_function(|lua, (index, item_index): (Value, Value)| {
@@ -567,7 +568,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     count,
                     Value::String(lua.create_string(&link)?),
                 ],
-                _ => vec![Value::Nil, count],
+                _ => {
+                    super::live::write_live(|l| l.merchant_cost_item_miss(cost.item_id));
+                    vec![Value::Nil, count]
+                }
             }))
         })?,
     )?;

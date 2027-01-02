@@ -625,7 +625,7 @@ pub(crate) enum RecordWait {
     ItemText(u64),
     /// The merchant rows', from a row's record read (`0x584680` -> `0x5844c0`).
     Merchant,
-    /// The buyback rows', from a buyback row's record read (`0x58515d` -> `0x5840b0`).
+    /// The buyback rows' and the cost items', from a buyback row's record read (`0x58515d` -> `0x5840b0`) or `GetMerchantItemCostItem`'s (`0x58490a` -> `0x5840b0`).
     Buyback,
     /// The trainer's, from a recipe's description read (`0x595b02` -> `0x593ca0`).
     Trainer,

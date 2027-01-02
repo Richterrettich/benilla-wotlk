@@ -4336,6 +4336,12 @@ impl LiveState for LiveView<'_, '_> {
         Some(self.merchant.as_mut()?.row(list, index, ask, waits))
     }
 
+    fn merchant_cost_item_miss(&mut self, item_id: u32) -> Option<()> {
+        let waits = self.record_waits.as_deref_mut();
+        self.merchant.as_ref()?.cost_item_miss(item_id, waits);
+        Some(())
+    }
+
     fn can_merchant_repair(&self) -> Option<bool> {
         Some(self.merchant.as_ref()?.can_repair())
     }

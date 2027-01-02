@@ -1597,6 +1597,64 @@ fn the_merchant_sends_in_its_calls_and_its_watches_fire_from_the_handler() {
     assert_eq!(sent, vec![(NPC, 11, 4, 255)], "sent inside the call");
 }
 
+/// `GetMerchantItemCostItem`'s miss leaves the `0x5840b0` callback (`0x58490a`), once for any number of calls (flag 1, `0x67cae8`); the record's answer, a missing one too, fires one `MERCHANT_UPDATE`, vendor or none. A row's read alone leaves none.
+#[test]
+fn a_cost_item_read_on_a_miss_fires_merchant_update_when_its_record_lands() {
+    let Some(mut rig) = Rig::login(&[OBJECT_TYPE_PLAYER]) else {
+        return;
+    };
+    let _rx = tap(&mut rig);
+    let cost = |item| benilla_formats::ExtendedCostRow {
+        items: [(item, 5), (0, 0), (0, 0), (0, 0), (0, 0)],
+        ..Default::default()
+    };
+    rig.app
+        .world_mut()
+        .insert_resource(crate::frames::merchant::ExtendedCosts(
+            [(1, cost(4401)), (2, cost(4402)), (3, cost(4403))]
+                .into_iter()
+                .collect(),
+            Default::default(),
+        ));
+    let answer = |entry, known: bool| SessionEvent::ItemTemplate {
+        entry,
+        info: known.then(|| Box::new(crate::items::test_template("Token"))),
+    };
+    let rows = (1..=3)
+        .map(|i| benilla_protocol::messages::VendorItem {
+            extended_cost: i,
+            ..vendor_row(10 + i, i, 1)
+        })
+        .collect();
+    rig.packets(vec![npc_at(NPC, 0x80, NEAR)], 2);
+    rig.packets((11..=13).map(|e| answer(e, true)).collect(), 2);
+    // The stock window calls the verb for every row it draws; only the test's calls count here.
+    call(&mut rig, "MerchantFrame:UnregisterAllEvents()");
+    rig.packets(vec![vendor_list(NPC, rows)], 2);
+    let updates = |rig: &mut Rig, entry, known| {
+        let seen = rig.packets(vec![answer(entry, known)], 2);
+        pin(&seen, &["MERCHANT_UPDATE"], &[]).len()
+    };
+
+    // The row's read asks for nothing back.
+    assert_eq!(eval(&mut rig, "select(7, GetMerchantItemInfo(3))"), "1");
+    assert_eq!(updates(&mut rig, 4403, true), 0);
+
+    for _ in 0..2 {
+        assert_eq!(eval(&mut rig, "GetMerchantItemCostItem(1, 1)"), "nil");
+    }
+    assert_eq!(updates(&mut rig, 4401, true), 1);
+    assert_eq!(
+        eval(&mut rig, "select(3, GetMerchantItemCostItem(1, 1)) ~= nil"),
+        "true"
+    );
+
+    assert_eq!(eval(&mut rig, "GetMerchantItemCostItem(2, 1)"), "nil");
+    call(&mut rig, "CloseMerchant()");
+    assert_eq!(updates(&mut rig, 4402, false), 1, "missing, window closed");
+    assert_eq!(updates(&mut rig, 4402, false), 0, "the callback ran once");
+}
+
 const TAXI_EVENTS: &[&str] = &[
     "TAXIMAP_OPENED",
     "TAXIMAP_CLOSED",

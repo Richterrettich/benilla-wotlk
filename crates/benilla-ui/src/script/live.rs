@@ -2874,6 +2874,11 @@ pub trait LiveState {
         None
     }
 
+    /// `GetMerchantItemCostItem`'s record miss on `item_id`, leaving the `0x5840b0` callback (`0x58490a`); `None` where no view lends the merchant.
+    fn merchant_cost_item_miss(&mut self, _item_id: u32) -> Option<()> {
+        None
+    }
+
     /// Whether the vendor's unit is held with the repair bit (`0x5845b0`); `None` where no view lends the merchant.
     fn can_merchant_repair(&self) -> Option<bool> {
         None

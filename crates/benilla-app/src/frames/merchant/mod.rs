@@ -200,7 +200,7 @@ pub(crate) fn record_callback(world: &mut World) {
     }
 }
 
-/// The buyback rows' record callback (`0x5840b0`): `MERCHANT_UPDATE`, vendor or none.
+/// The record callback of the buyback rows and the cost items (`0x5840b0`): `MERCHANT_UPDATE`, vendor or none.
 pub(crate) fn buyback_record_callback(world: &mut World) {
     if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
         ui.fire("MERCHANT_UPDATE", vec![]);
@@ -667,6 +667,15 @@ impl MerchantLive<'_, '_> {
                     self.props.as_deref(),
                     &self.commands,
                 ))
+            }
+        }
+    }
+
+    /// `GetMerchantItemCostItem`'s record read (`0x58490a`): a miss leaves the buyback rows' callback, unless that callback already waits on the record (flag 1, `0x67cae8`).
+    pub(crate) fn cost_item_miss(&self, entry: u32, waits: Option<&mut crate::items::RecordWaits>) {
+        if self.items.template_cached(entry).is_none() {
+            if let Some(w) = waits {
+                w.wait(entry, crate::items::RecordWait::Buyback, true);
             }
         }
     }
