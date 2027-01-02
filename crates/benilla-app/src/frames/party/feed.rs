@@ -231,18 +231,26 @@ pub(super) fn raid_roster_row(
     };
     let stats = group.stats.get(&m.guid);
     let held = held(m.guid);
-    let online = held.is_some() || m.status & member_status::ONLINE != 0;
+    // With no object, online is the record's bit 0 (`0x57383d`), which each list sets for any
+    // non-zero status byte (`0x57533d`-`0x57534d`); a row with no record yet has only that.
+    let online =
+        held.is_some() || stats.map_or_else(|| m.listed_online(), PartyMemberStatsInfo::is_online);
     // Held, the level and death are the object's and the zone is our own area; else the
     // record's (`0x573690`).
     let (level, zone, dead) = match held {
         Some((level, dead)) => (level, me.and_then(|me| me.area).and_then(zone_name), dead),
         None => (
-            stats.and_then(|s| s.level).map_or(0, u32::from),
+            // An offline member's level is 0 (`0x5737a9`).
+            stats
+                .filter(|_| online)
+                .and_then(|s| s.level)
+                .map_or(0, u32::from),
             stats
                 .and_then(|s| s.zone)
                 .and_then(|z| zone_name(u32::from(z))),
-            // The record arm needs both `DEAD` and `ONLINE`: an offline dead member is nil.
-            online && m.status & member_status::DEAD != 0,
+            // Dead is the record's bits 4 and 1 together (`0x573860`-`0x57386a`): an offline
+            // dead member is nil.
+            online && stats.is_some_and(|s| s.has_status(member_status::DEAD)),
         ),
     };
     Some(row(
@@ -1831,15 +1839,15 @@ mod tests {
             own_flags: 0,
             leader: 0x5E1F,
             members: vec![
-                // Alice: subgroup 2 (stored), an assistant, online and dead.
+                // Alice: subgroup 2 (stored), an assistant, online.
                 member(
                     0xA11CE,
                     "Alice",
-                    member_status::ONLINE | member_status::DEAD,
+                    member_status::ONLINE,
                     2 | GROUP_MEMBER_ASSISTANT,
                 ),
-                // Bob: subgroup 0, offline and dead, which must not set return 9.
-                member(0xB0B, "Bob", member_status::DEAD, 0),
+                // Bob: subgroup 0, offline.
+                member(0xB0B, "Bob", member_status::OFFLINE, 0),
             ],
             ..Default::default()
         }
@@ -1847,8 +1855,17 @@ mod tests {
         group.stats.insert(
             0xA11CE,
             PartyMemberStatsInfo {
+                status: Some((member_status::ONLINE | member_status::DEAD).into()),
                 level: Some(58),
                 zone: Some(1537),
+                ..Default::default()
+            },
+        );
+        // Bob's record: offline and dead, which must not set return 9.
+        group.stats.insert(
+            0xB0B,
+            PartyMemberStatsInfo {
+                status: Some(member_status::DEAD.into()),
                 ..Default::default()
             },
         );
@@ -1890,7 +1907,7 @@ mod tests {
         assert!(!roster[1].online, "offline");
         assert!(!roster[1].ninth, "0x4 without 0x1 is not the arm");
         assert_eq!(roster[1].class, None);
-        assert_eq!(roster[1].zone, None, "no stats packet, no zone");
+        assert_eq!(roster[1].zone, None, "no zone in the record");
 
         // Held, the same member answers off the object: online, its level and death, our area.
         let offline = roster[1].guid;
@@ -1915,6 +1932,78 @@ mod tests {
         // `IsRaidLeader()` still answers 1.
         group.group_type = 0;
         assert!(raid_roster(&group, Some(&me), &names, &zone, &|_| None).is_empty());
+    }
+
+    /// A member with no object reads online and dead off their record, never off the list's
+    /// status byte, of which a list keeps only whether it is non-zero (`0x573690`, `0x574f10`).
+    #[test]
+    fn an_unheld_raid_rows_online_and_dead_are_the_records() {
+        const MEMBER: u64 = 0xA11CE;
+        const ME: u64 = 0x5E1F;
+        let list = |group: &mut GroupState, status: u8| {
+            let m = GroupMemberEntry {
+                name: "Alice".into(),
+                guid: MEMBER,
+                status,
+                flags: 0,
+                roles: 0,
+            };
+            group.apply_list(GROUPTYPE_RAID, 0, vec![m], ME, None, Some(ME));
+        };
+        let stats = |group: &mut GroupState, status: u8| {
+            let info = PartyMemberStatsInfo {
+                status: Some(status.into()),
+                level: Some(58),
+                ..Default::default()
+            };
+            group.apply_stats(MEMBER, false, info);
+        };
+        let read = |group: &GroupState, held: Option<(u32, bool)>| {
+            let names = NameCache::default();
+            let row = raid_roster_row(group, None, &names, &|_| None, &|_| held, 0)
+                .expect("the member's row");
+            (row.online, row.ninth, row.level)
+        };
+        const ON: u8 = member_status::ONLINE;
+        const DEAD: u8 = member_status::DEAD;
+        let mut group = GroupState::default();
+
+        // No record yet: the row has what the list gave, any non-zero byte online.
+        list(&mut group, member_status::PVP);
+        assert_eq!(read(&group, None), (true, false, 0));
+        list(&mut group, ON | DEAD);
+        assert_eq!(read(&group, None), (true, false, 0), "the list's dead bit");
+
+        // The record's dead bit, over a list byte of online, and kept by the next list.
+        stats(&mut group, ON | DEAD);
+        list(&mut group, ON);
+        assert_eq!(read(&group, None), (true, true, 58));
+        list(&mut group, ON);
+        assert_eq!(read(&group, None), (true, true, 58), "a second list");
+
+        // The list's dead bit over a record without it.
+        stats(&mut group, ON);
+        list(&mut group, ON | DEAD);
+        assert_eq!(read(&group, None), (true, false, 58));
+
+        // PvP alone in the list's byte, a battleground's offline member: online.
+        list(&mut group, member_status::PVP);
+        assert_eq!(read(&group, None), (true, false, 58));
+
+        // Offline with the dead bit: not dead, level 0.
+        stats(&mut group, ON | DEAD);
+        list(&mut group, member_status::OFFLINE);
+        assert_eq!(read(&group, None), (false, false, 0));
+
+        // The ghost bit alone is not dead.
+        stats(&mut group, ON | member_status::GHOST);
+        assert_eq!(read(&group, None), (true, false, 58));
+
+        // Held, the object answers, whatever the record and the list say.
+        stats(&mut group, DEAD);
+        assert_eq!(read(&group, Some((71, false))), (true, false, 71));
+        stats(&mut group, ON);
+        assert_eq!(read(&group, Some((71, true))), (true, true, 71));
     }
 
     #[test]
