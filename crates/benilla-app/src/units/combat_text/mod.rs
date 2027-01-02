@@ -81,6 +81,7 @@ const LINE_NDC_Y: f32 = 0.8;
 /// The plane through the eye and that line, which `0x7e5c30` holds a new text under.
 struct ViewLine {
     eye: Vec3,
+    ahead: Vec3,
     normal: Vec3,
 }
 
@@ -91,16 +92,18 @@ impl ViewLine {
         let ray = |x| cam.ndc_to_world(&turn, Vec3::new(x, LINE_NDC_Y, 0.5));
         Some(Self {
             eye: pose.translation(),
+            ahead: *pose.forward(),
             normal: ray(-1.0)?.cross(ray(1.0)?),
         })
     }
 
-    /// The plane's height straight above or below `at`. The client divides by the normal's up part
-    /// unguarded (`0x7e5e71`-`0x7e5e77`), so looking up far enough to tip the plane past vertical
-    /// puts the height under the view ahead.
-    fn height(&self, at: Vec3) -> f32 {
+    /// The line's height straight above or below `at`, `None` where the plane is met only behind the
+    /// eye. The client divides by the normal's up part unguarded (`0x7e5e77`) and takes that height
+    /// too, which hides a text in plain view (docs/deviations/bugs.md).
+    fn height(&self, at: Vec3) -> Option<f32> {
         let d = at - self.eye;
-        self.eye.y - (self.normal.x * d.x + self.normal.z * d.z) / self.normal.y
+        let up = -(self.normal.x * d.x + self.normal.z * d.z) / self.normal.y;
+        (self.ahead.dot(Vec3::new(d.x, up, d.z)) > 0.0).then_some(self.eye.y + up)
     }
 }
 
@@ -276,7 +279,7 @@ pub(crate) fn float_combat_text(
         let mut pos = overhead - Vec3::Y / 3.0;
         // A start above the line drops to it less the whole rise, which ends on it
         // (`0x7e5e4e`-`0x7e5e9c`).
-        if let Some(height) = line.as_ref().map(|l| l.height(pos)) {
+        if let Some(height) = line.as_ref().and_then(|l| l.height(pos)) {
             if pos.y > height {
                 pos.y = height - CATEGORIES[spawn.category as usize].rise;
             }
@@ -830,16 +833,21 @@ mod tests {
         }
     }
 
-    /// The line's plane tips past vertical looking up more than about 68 degrees, and the client's
-    /// unguarded divide then puts the height far under a unit in view.
+    /// Looking up more than about 68 degrees the line's plane tips past vertical, and the client's
+    /// unguarded divide (`0x7e5e77`) puts a text in view far under the eye. Here it stays over its
+    /// unit, also straight over the eye just before the plane tips.
     #[test]
-    fn looking_steeply_up_takes_the_clients_height() {
+    fn looking_steeply_up_leaves_a_text_in_view() {
         let eye = Vec3::new(5842.4, 650.0, -595.6);
-        let (mut app, _, _) = view_app(eye, 80f32.to_radians());
-        let ahead = Quat::from_rotation_y(0.7) * Vec3::new(0.0, 0.0, -2.0);
-        let overhead = eye + ahead + Vec3::Y * 11.0;
-        let pos = float_at(&mut app, overhead, 0);
-        assert!(pos.y < eye.y - 2.0, "{pos}");
+        let heading = Quat::from_rotation_y(0.7);
+        for (pitch, out) in [(67f32, 0.3), (69.0, -1.0), (80.0, -2.0), (89.0, -0.5)] {
+            let (mut app, camera, pose) = view_app(eye, pitch.to_radians());
+            let overhead = eye + heading * Vec3::new(0.0, 11.0, out);
+            let pos = float_at(&mut app, overhead, 0);
+            assert_eq!(pos, overhead - Vec3::Y / 3.0, "pitch {pitch}");
+            let seen = on_screen(&camera, pose, pos);
+            assert!((0.0..768.0).contains(&seen.y), "pitch {pitch}: {seen}");
+        }
     }
 
     /// `0x7e5ea1`, `0x7e7135`: a text made while the camera holds a transport is drawn where that

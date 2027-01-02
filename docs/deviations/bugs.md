@@ -635,6 +635,15 @@ means and records the difference here.
   column down the rect's middle.
 - **benilla:** drops a number whose rect draws no world, as one off its sides.
 
+## World text: a start while looking almost straight up
+
+- **12340:** A floating number that would start above the view starts lower, under a plane near the
+  view's top. The height comes from a divide by that plane's slope with no guard (`0x7e5e77`). From
+  about 68 degrees up the plane tips past vertical, and the height lands far under the camera, so
+  the number over a unit in plain view is never seen.
+- **benilla:** lowers the number only to a height in front of the camera, and leaves it over the unit
+  otherwise.
+
 ## World text: a camera that boards or leaves a transport
 
 - **12340:** A floating number made while the camera holds a transport keeps its point in that
