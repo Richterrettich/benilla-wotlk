@@ -1309,6 +1309,38 @@ fn an_object_links_into_shown_defs_alone() {
     assert_eq!(on(&map), [0, 1]);
 }
 
+/// An M2 object counts as held with its model once the map has read its collision.
+#[test]
+fn an_object_is_held_with_its_model_once_read() {
+    let object = FacetObject {
+        guid: 2,
+        model: "car.m2".into(),
+        position: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+        go_type: 11,
+        id: 2,
+        solid: false,
+        doodad: true,
+        room: None,
+    };
+    let v = Vec3::new(1.0, 1.0, 1.0);
+    let model = std::sync::Arc::new(doodad::Model {
+        bounds: Bounds::new(v, v),
+        collision_box: Bounds::new(v, v),
+        vertices: vec![v],
+        indices: vec![],
+        normals: vec![],
+    });
+    let mut map = FacetMap::new(false, |_, _| false);
+    assert!(!map.holds_object_model(2), "not streamed");
+    let objects = [object];
+    map.set_objects(&objects, &|_| None);
+    assert!(!map.holds_object_model(2), "its model not read");
+    map.set_objects(&objects, &|_| Some(model.clone()));
+    assert!(map.holds_object_model(2));
+}
+
 /// A destructible building's placement is the def of the damage state it shows, and keeps the place
 /// its defs took together (`0x710be0`); any other object's new model takes the list's tail
 /// (`0x7bf1a5`).

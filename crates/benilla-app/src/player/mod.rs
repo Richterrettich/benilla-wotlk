@@ -35,6 +35,8 @@ pub(crate) mod camera_dynamics;
 pub(crate) mod camera_zoom;
 pub(crate) mod cast_track;
 mod controller;
+// Whether the model of the transport under the body is in, which the settle hold waits for.
+mod deck_model;
 mod world_focus;
 // The remembered camera pose, inside `player/` to read the rig's `pub(super)` fields.
 mod camera_saved;
