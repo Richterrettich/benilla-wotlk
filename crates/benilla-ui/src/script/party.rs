@@ -76,8 +76,8 @@ pub struct RaidMemberInfo {
     /// Return 8, which also picks return 7's offline arm.
     pub online: bool,
     /// Return 9, unnamed: `1` for a streamed member whose health (`[obj+0x110 +0x40]`) is 0 or
-    /// below, or an unstreamed one whose roster status (`[+0x18]`) has both `0x1` and `0x4`,
-    /// vmangos's `ONLINE` and `DEAD`, from which the app fills it. Addons read it as `isDead`.
+    /// below, or an unstreamed one whose record status (row `+0x18`) has both `0x1` and `0x4`,
+    /// `ONLINE` and `DEAD`, from which the app fills it. Addons read it as `isDead`.
     pub ninth: bool,
     /// The member's assignment bits, main tank 0x2 and main assist 0x4: return 10's role and
     /// `GetPartyAssignment`'s source.
