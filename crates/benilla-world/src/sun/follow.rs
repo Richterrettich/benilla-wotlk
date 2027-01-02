@@ -131,7 +131,7 @@ impl FlareGate<'_, '_> {
             self.probe.0[body] = disc;
         }
         let target = if disc.is_some() {
-            base * self.share.0[body]
+            base * self.share.get(body)
         } else {
             0.0
         };
@@ -554,7 +554,9 @@ mod tests {
         app.init_resource::<crate::liquid::SubmergedEye>();
         app.init_resource::<crate::skybox::SkyboxWeight>();
         app.init_resource::<GlareProbe>();
-        app.insert_resource(GlareShare([share, 0.0]));
+        let shares = GlareShare::default();
+        shares.set(SUN, share);
+        app.insert_resource(shares);
         app.insert_resource(CameraInteriorClaim(room));
         app.init_resource::<Env>();
         let mut time = Time::<()>::default();

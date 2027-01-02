@@ -141,6 +141,7 @@ pub(crate) struct GxWorld {
 use super::pool::GxTexturePool;
 use super::{record_flags, RECORD_FOG_BIT};
 use benilla_world::ext_shadow::Scenery;
+use benilla_world::sun::{draw_glare_queries, glare_query_set, resolve_glare_queries};
 
 /// One coalesced draw run of adjacent live items sharing bind-group slot, pipeline bucket and
 /// selection key; a killed item is never in one.
@@ -1039,15 +1040,13 @@ impl ViewNode for MergedMainOpaque3dNode {
             .flatten();
 
         let mut color_attachment = target.get_color_attachment();
-        // When Transparent3d runs in this same pass, no later pass reads the MSAA colour texture,
-        // nor the depth unless the glare's measure does: discard so tile GPUs resolve straight from
-        // on-chip memory without DRAM writeback.
+        // When Transparent3d runs in this same pass, no later pass reads the MSAA colour or depth
+        // textures: discard both so tile GPUs resolve straight from on-chip memory without DRAM
+        // writeback.
         if !keep_depth && color_attachment.resolve_target.is_some() {
             color_attachment.ops.store = StoreOp::Discard;
         }
-        // The glare's measure samples the depth after this pass.
-        let read_later = benilla_world::sun::reads_view_depth(world, view_entity);
-        let depth_attachment = depth.get_attachment(if keep_depth || read_later {
+        let depth_attachment = depth.get_attachment(if keep_depth {
             StoreOp::Store
         } else {
             StoreOp::Discard
@@ -1059,7 +1058,9 @@ impl ViewNode for MergedMainOpaque3dNode {
             color_attachments: &[Some(color_attachment)],
             depth_stencil_attachment: Some(depth_attachment),
             timestamp_writes: None,
-            occlusion_query_set: None,
+            occlusion_query_set: (!keep_depth)
+                .then(|| glare_query_set(world, view_entity))
+                .flatten(),
         });
         let span = diagnostics.pass_span(&mut pass, "main_opaque_pass_3d");
         if let Some(viewport) = camera.viewport.as_ref() {
@@ -1091,7 +1092,16 @@ impl ViewNode for MergedMainOpaque3dNode {
                 }
             }
         }
+        // After all of the world's depth, the portal paint's included; the split's second pass
+        // takes them otherwise.
+        if !keep_depth {
+            draw_glare_queries(&mut pass, world, view_entity);
+        }
         span.end(&mut pass);
+        drop(pass);
+        if !keep_depth {
+            resolve_glare_queries(render_context, world, view_entity);
+        }
         Ok(())
     }
 }
@@ -1135,7 +1145,7 @@ impl ViewNode for MergedMainTransparent3dNode {
             color_attachments: &[Some(target.get_color_attachment())],
             depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
             timestamp_writes: None,
-            occlusion_query_set: None,
+            occlusion_query_set: glare_query_set(world, view_entity),
         });
         let span = diagnostics.pass_span(&mut pass, "main_transparent_pass_3d");
         if let Some(viewport) = camera.viewport.as_ref() {
@@ -1144,7 +1154,10 @@ impl ViewNode for MergedMainTransparent3dNode {
         if let Err(err) = transparent_phase.render(&mut pass, world, view_entity) {
             error!("Error encountered while rendering the transparent phase {err:?}");
         }
+        draw_glare_queries(&mut pass, world, view_entity);
         span.end(&mut pass);
+        drop(pass);
+        resolve_glare_queries(render_context, world, view_entity);
         Ok(())
     }
 }

@@ -20,7 +20,7 @@ mod setup;
 
 use follow::{follow_moons, follow_stars, follow_sun};
 pub use materials::{CelestialMaterial, StarMaterial};
-pub use measure::reads_view_depth;
+pub use measure::{draw_glare_queries, glare_query_set, resolve_glare_queries};
 use setup::setup_sun;
 
 /// Which sun sprite: the disc or its additive lens-flare glare.

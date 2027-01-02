@@ -25,6 +25,8 @@ benilla-movement = { path = "../benilla-movement" }
 bevy.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# The glare's occlusion queries, which bevy has no wrapper for.
+wgpu.workspace = true
 
 # macOS AppKit calls, at `benilla-app`'s pins so the graph has one objc2.
 [target.'cfg(target_os = "macos")'.dependencies]
