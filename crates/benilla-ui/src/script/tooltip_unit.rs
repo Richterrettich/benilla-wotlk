@@ -128,6 +128,25 @@ fn append_beast_lore(lua: &Lua, this: &Table, lore: &BeastLore) -> mlua::Result<
     Ok(())
 }
 
+/// The skinnable line's text and colour: the skill ramp's colour and colourblind mark by our spell's points (`0x620fa5`), red and unmarked with no spell or points (`0x620f12`, `0x620f78`).
+fn skinnable_line(lua: &Lua, guid: u64, text: &str) -> (String, [f32; 4]) {
+    let skill = crate::script::read_live(|l| l.tooltip_skin_skill(guid)).flatten();
+    let Some((required, points)) = skill.filter(|&(_, points)| points > 0) else {
+        return (text.to_string(), SKILL_COLOURS[4]);
+    };
+    let rung = skill_rung(required, points);
+    let colorblind = crate::script::model_mut_of(lua)
+        .cvars
+        .get("colorblindmode")
+        .is_some_and(|c| crate::script::cvars::sstr_to_int(&c.value) != 0);
+    let mark = if colorblind {
+        skill_rung_suffix(rung)
+    } else {
+        ""
+    };
+    (format!("{mark}{text}"), SKILL_COLOURS[usize::from(rung)])
+}
+
 /// The owner line's text (`0x61e830`): `UNITNAME_SUMMON_TITLE<title>` as a format with the owner's
 /// name in its `%s` (`0x61e9e3`); `None` where the VM defines no such string, as an empty
 /// `GetText` prints no line.
@@ -364,10 +383,9 @@ fn append_status_lines(lua: &Lua, this: &Table, u: &UnitState) -> mlua::Result<b
             append_beast_lore(lua, this, &lore)?;
         }
     }
-    // The skinnable line (`0x620ee0`); not applied: the skill colour when the spell's points are
-    // set.
+    // The skinnable line (`0x620ee0`).
     if let Some(text) = u.skinnable.and_then(|key| crate::strings::global(lua, key)) {
-        append_line(lua, this, (text, RED), None, false)?;
+        append_line(lua, this, skinnable_line(lua, u.guid, &text), None, false)?;
     }
     // An unheld member's zone, in the "Leader" line's seat (`0x621ddd`-`0x621e2e`).
     if let Some(zone) = u.unheld_member.as_ref().and_then(|m| m.zone.clone()) {

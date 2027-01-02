@@ -531,36 +531,19 @@ impl SkinInputs<'_, '_> {
         me: Option<&ObjectStore>,
     ) -> Option<(String, i32)> {
         let spells = self.spells.as_deref()?;
-        let d = spells.catalog.get(spell_id);
-        let min = d.map_or(0, |d| {
-            d.effects
-                .iter()
-                .position(|&e| e == benilla_formats::SPELL_EFFECT_SKINNING)
-                .map_or(0, |slot| {
-                    let mods = self
-                        .spell_mods
-                        .as_deref()
-                        .map(|m| m as &dyn benilla_formats::SpellMods);
-                    let level = crate::spell::player_spell_level(
-                        d,
-                        spell_id,
-                        me,
-                        self.skill_lines.as_ref().map(|s| &*s.catalog),
-                        Some(&spells.catalog),
-                        self.items.as_deref(),
-                    );
-                    benilla_formats::effect_points_int(d, slot, level, mods).0
-                })
-        });
-        let level = store.0.unit_level().unwrap_or(0) as i32;
-        let required = if level <= 10 {
-            1
-        } else if level < 20 {
-            (level * 5 - 50) * 2
-        } else {
-            level * 5
-        };
-        (min < required).then(|| (d.map(|d| d.name.clone()).unwrap_or_default(), required))
+        let (required, points) = crate::frames::action::skinning_skill(
+            spell_id,
+            store,
+            me,
+            spells,
+            self.skill_lines.as_ref().map(|s| &*s.catalog),
+            self.items.as_deref(),
+            self.spell_mods.as_deref(),
+        );
+        (points < required).then(|| {
+            let d = spells.catalog.get(spell_id);
+            (d.map(|d| d.name.clone()).unwrap_or_default(), required)
+        })
     }
 }
 

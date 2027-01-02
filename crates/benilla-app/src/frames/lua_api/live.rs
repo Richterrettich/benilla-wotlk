@@ -164,6 +164,8 @@ pub(crate) struct LiveView<'w, 's> {
     /// The rune costs and cost modifiers the cooldown read's rune leg takes (`0x807c37`).
     rune_costs: Option<Res<'w, crate::frames::rune::RuneCosts>>,
     spell_mods: Option<Res<'w, crate::spell::SpellModifiers>>,
+    /// The learned skinning slots, the skinnable line's spell (`0x53bce0`).
+    learned: Option<Res<'w, crate::frames::action::LearnedAbilities>>,
     /// `predictedHealth` and `predictedPower`, the usable walk's power leg's.
     cvars: Option<Res<'w, crate::runtime::cvars::Cvars>>,
     /// The player's book, which the book update builds (`0x53ca70`), and the rank chains.
@@ -726,6 +728,26 @@ impl LiveState for LiveView<'_, '_> {
             record,
             self.skill_lines.as_deref().map(|l| &*l.catalog),
             self.spells.as_deref().map(|s| &s.catalog),
+        ))
+    }
+
+    fn tooltip_skin_skill(&self, guid: u64) -> Option<(i32, i32)> {
+        let &entity = self.index.as_ref()?.0.get(&guid)?;
+        let store = self.stores.get(entity).ok()?;
+        let subject = crate::frames::action::SkinSubject::of(store, self.names.as_deref());
+        let spell_id = self.learned.as_deref()?.skinning_spell(subject)?;
+        let me = self.active_player().and_then(|g| {
+            let &entity = self.index.as_ref()?.0.get(&g)?;
+            self.stores.get(entity).ok()
+        });
+        Some(crate::frames::action::skinning_skill(
+            spell_id,
+            store,
+            me,
+            self.spells.as_deref()?,
+            self.skill_lines.as_deref().map(|l| &*l.catalog),
+            self.items.as_deref(),
+            self.spell_mods.as_deref(),
         ))
     }
 
@@ -4712,6 +4734,44 @@ mod tests {
             seen.push(world.resource::<Step>().1);
         }
         assert_eq!(seen, [Some(true), Some(true), Some(true), Some(false)]);
+    }
+
+    /// `0x620f09`: the corpse's kind picks the spell slot, so a skinner reads none for a mining corpse, and the line stays red.
+    #[test]
+    fn the_skinnable_line_asks_the_spell_of_the_corpses_kind() {
+        use crate::frames::action::{real_spells, LearnedAbilities};
+        use crate::units::names::{CreatureRecord, NameCache};
+        use benilla_protocol::messages::ObjectFields;
+        use benilla_session::net::{GuidIndex, ObjectStore};
+
+        const SKINNING: u32 = 8613;
+        let Some(spells) = real_spells() else { return };
+        let mut world = World::new();
+        world.insert_resource(spells);
+        let mut learned = LearnedAbilities::default();
+        learned.skinning[0] = Some(SKINNING);
+        world.insert_resource(learned);
+        let mut names = NameCache::default();
+        for (entry, type_flags) in [(1, 0), (2, 0x200)] {
+            let record = CreatureRecord {
+                type_flags,
+                ..Default::default()
+            };
+            names.insert_creature(entry, Some(record));
+        }
+        world.insert_resource(names);
+        let mut index = GuidIndex::default();
+        for (guid, entry) in [(10, 1), (20, 2)] {
+            // `OBJECT_FIELD_TYPE` unit, `OBJECT_FIELD_ENTRY`, `UNIT_FIELD_LEVEL` 15.
+            let fields = ObjectFields::from_pairs(&[(2, 9), (3, entry), (54, 15)]);
+            let entity = world.spawn(ObjectStore(fields)).id();
+            index.0.insert(guid, entity);
+        }
+        world.insert_resource(index);
+        let mut read = |guid| with_world_view(&mut world, |l| l.tooltip_skin_skill(guid));
+        // No body of our own holds no skill: the spell's base points against level 15's 50.
+        assert!(matches!(read(10), Some((50, _))));
+        assert_eq!(read(20), None);
     }
 
     /// `UnstablePet`'s gate with no player object refuses, as its lookup's miss returns (`0x5a1b0b`).

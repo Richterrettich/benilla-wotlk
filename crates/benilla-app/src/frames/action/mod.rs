@@ -442,6 +442,46 @@ pub(crate) fn skinnable_text_key(type_flags: u32) -> &'static str {
     ][skinning_type(type_flags)]
 }
 
+/// The skill a dead creature of `level` asks of its skinner (`0x620f7a`-`0x620fa2`, `0x731456`-`0x73147e`).
+fn skinning_required_skill(level: i32) -> i32 {
+    match level {
+        ..=10 => 1,
+        11..=19 => level * 10 - 100,
+        _ => level * 5,
+    }
+}
+
+/// The skill `store`'s level asks, and the points of `spell_id`'s effect `0x5f` (`0x620f20`-`0x620fa2`, `0x731405`-`0x73147e`); a missing row or effect reads 0 points.
+pub(crate) fn skinning_skill(
+    spell_id: u32,
+    store: &benilla_session::net::ObjectStore,
+    me: Option<&benilla_session::net::ObjectStore>,
+    spells: &Spells,
+    skill_lines: Option<&benilla_formats::SkillLineCatalog>,
+    items: Option<&crate::items::Items>,
+    mods: Option<&crate::spell::SpellModifiers>,
+) -> (i32, i32) {
+    let points = spells.catalog.get(spell_id).map_or(0, |d| {
+        d.effects
+            .iter()
+            .position(|&e| e == benilla_formats::SPELL_EFFECT_SKINNING)
+            .map_or(0, |slot| {
+                let level = crate::spell::player_spell_level(
+                    d,
+                    spell_id,
+                    me,
+                    skill_lines,
+                    Some(&spells.catalog),
+                    items,
+                );
+                let mods = mods.map(|m| m as &dyn benilla_formats::SpellMods);
+                benilla_formats::effect_points_int(d, slot, level, mods).0
+            })
+    });
+    let level = store.0.unit_level().unwrap_or(0) as i32;
+    (skinning_required_skill(level), points)
+}
+
 impl LearnedAbilities {
     /// The skinning lookup (`0x53bce0`): the spell the skin cursor, click and tooltip read for
     /// `subject`, `None` when its slot is empty.
@@ -681,6 +721,13 @@ mod learned_tests {
             miner.skinning_spell(SkinSubject::Creature { type_flags: 0 }),
             None
         );
+    }
+
+    /// `0x620f7a`-`0x620fa2`: 1 up to level 10, ten times the level less 100 below 20, then five times.
+    #[test]
+    fn the_skinning_requirement_follows_the_creatures_level() {
+        let asked = [1, 10, 11, 15, 19, 20, 80].map(skinning_required_skill);
+        assert_eq!(asked, [1, 1, 10, 50, 90, 100, 400]);
     }
 
     /// The install's auto-ranged spell carries `AttributesEx4 & 0x1000000` (`0x54227c`): Auto Shot

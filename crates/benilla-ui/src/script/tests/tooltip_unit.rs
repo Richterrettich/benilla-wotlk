@@ -67,7 +67,7 @@ fn the_plates_bar_is_built_at_the_health_field() {
     .unwrap();
 }
 
-/// A creature: gold name, subtitle, the CLASS_TYPE level line, red Skinnable.
+/// A creature: gold name, subtitle, the CLASS_TYPE level line, Skinnable.
 #[test]
 fn creature_line_law() {
     let mut s = script();
@@ -1271,4 +1271,75 @@ fn set_unit_answers_only_with_the_threat_line() {
         assert_eq!(s.eval::<Option<i64>>(ask).unwrap(), None, "offline");
     });
     assert!(s.take_errors().is_empty());
+}
+
+/// The skinnable line's text and colour bytes, over a view holding `skill` for the wolf.
+fn skinnable_line(skill: Option<(i32, i32)>, colorblind: bool) -> (String, [u8; 3]) {
+    let mut s = script();
+    seed_level_strings(&mut s);
+    s.register_cvars([("colorblindMode", if colorblind { "1" } else { "0" })]);
+    s.set_screen_size(800.0, 600.0);
+    let u = wolf();
+    let mut view = crate::script::live::TestView::default();
+    view.skin_skill.extend(skill.map(|skill| (u.guid, skill)));
+    s.set_unit("target", Some(u));
+    s.with_live(&mut view, |s| {
+        s.run(
+            r#"
+            local a = CreateFrame("Button", "UF1"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
+            TT = CreateFrame("GameTooltip", "TT")
+            TT:SetOwner(a, "ANCHOR_RIGHT")
+            TT:SetUnit("target") assert(TT:IsShown())
+            local line = _G["TTTextLeft" .. TT:NumLines()]
+            local r, g, b = line:GetTextColor()
+            TEXT = line:GetText()
+            RGB = format("%d %d %d", r * 255 + 0.5, g * 255 + 0.5, b * 255 + 0.5)
+        "#,
+        )
+        .unwrap();
+    });
+    assert!(s.take_errors().is_empty());
+    let rgb: String = s.lua().globals().get("RGB").unwrap();
+    let mut bytes = rgb.split(' ').map(|c| c.parse().unwrap());
+    (
+        s.lua().globals().get("TEXT").unwrap(),
+        std::array::from_fn(|_| bytes.next().unwrap()),
+    )
+}
+
+const RED_RGB: [u8; 3] = [255, 32, 32];
+
+/// With no spell (`0x620f12`) or no points (`0x620f78`) the line stays red, with no mark even in
+/// colourblind mode.
+#[test]
+fn the_skinnable_line_is_red_and_unmarked_without_the_spell_or_its_points() {
+    let plain = ("[SKINNABLE_LEATHER]".to_string(), RED_RGB);
+    assert_eq!(skinnable_line(None, true), plain);
+    assert_eq!(skinnable_line(Some((1, 0)), true), plain);
+}
+
+/// The ramp's rungs (`0x61a1f0`) and their colourblind marks, the mark only in that mode.
+#[test]
+fn the_skinnable_line_takes_the_skill_ramps_colour_and_mark() {
+    for (points, mark, rgb) in [
+        (200, "", [128, 128, 128]),
+        (199, "[+] ", [64, 192, 64]),
+        (150, "[+] ", [64, 192, 64]),
+        (125, "[++] ", [255, 255, 0]),
+        (100, "[+++] ", [255, 128, 64]),
+        (99, "[-] ", RED_RGB),
+    ] {
+        let marked = (format!("{mark}[SKINNABLE_LEATHER]"), rgb);
+        assert_eq!(
+            skinnable_line(Some((100, points)), true),
+            marked,
+            "{points}"
+        );
+        let plain = ("[SKINNABLE_LEATHER]".to_string(), rgb);
+        assert_eq!(
+            skinnable_line(Some((100, points)), false),
+            plain,
+            "{points}"
+        );
+    }
 }

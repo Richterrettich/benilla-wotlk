@@ -149,6 +149,12 @@ pub trait LiveState {
         None
     }
 
+    /// The skill the dead unit `guid` asks and our skinning spell's points (`0x620ee0`); `None`
+    /// without a spell of its kind.
+    fn tooltip_skin_skill(&self, _guid: u64) -> Option<(i32, i32)> {
+        None
+    }
+
     /// The reach of the held unit `guid` at the call, which the range verbs measure (`0x51b240`, `0x612f10`):
     /// `Some(None)` with no such unit or no player object, `None` where the view holds no units.
     fn unit_reach(&self, _guid: u64) -> Option<Option<super::UnitReach>> {
@@ -3143,6 +3149,8 @@ pub(crate) struct TestView {
     pub dynamic_flags: std::collections::HashMap<u64, u32>,
     /// What the Beast Lore lines read of each unit.
     pub beast_lore: std::collections::HashMap<u64, super::BeastLore>,
+    /// Each skinnable unit's required skill and our spell's points.
+    pub skin_skill: std::collections::HashMap<u64, (i32, i32)>,
     /// Each held player's `PLAYER_FLAGS`; a held unit absent here is no player.
     pub player_flags: std::collections::HashMap<u64, u32>,
     /// Each logged quest's special item.
@@ -4254,6 +4262,10 @@ impl LiveState for TestView {
 
     fn tooltip_beast_lore(&self, guid: u64) -> Option<super::BeastLore> {
         self.beast_lore.get(&guid).cloned()
+    }
+
+    fn tooltip_skin_skill(&self, guid: u64) -> Option<(i32, i32)> {
+        self.skin_skill.get(&guid).copied()
     }
 
     fn player_flags(&self, guid: u64) -> Option<u32> {

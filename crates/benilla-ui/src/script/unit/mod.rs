@@ -224,7 +224,7 @@ pub struct UnitState {
     pub racial_leader: bool,
     /// `UNIT_FIELD_FLAGS`' PvP bit: `UnitIsPVP` and the tooltip's PvP line.
     pub pvp: bool,
-    /// The GlobalString of the tooltip's red skinnable line (`UNIT_SKINNABLE_LEATHER`, `_HERB`,
+    /// The GlobalString of the tooltip's skinnable line (`UNIT_SKINNABLE_LEATHER`, `_HERB`,
     /// `_ROCK`, `_BOLTS`), set for a non-player with `UNIT_FIELD_FLAGS`' skinnable bit.
     pub skinnable: Option<&'static str>,
     /// A dead unit's master looter and round-robin looter by name (`SMSG_LOOT_LIST`), the
