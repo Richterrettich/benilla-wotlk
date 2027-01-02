@@ -545,8 +545,9 @@ fn the_history_read_and_the_on_hold_test_answer_as_before() {
                             let old = cds
                                 .info(spell, entry, catalog.and_then(|c| c.get(spell)), now)
                                 .ui_triple(anchor, ui_now);
-                            let new =
-                                history_read(&cds, catalog, spell, entry, now, anchor, ui_now);
+                            let new = history_read(
+                                &cds, catalog, spell, entry, None, now, anchor, ui_now,
+                            );
                             assert_eq!(old, new, "{hname} {spell} {entry} {at}");
                             cases += 1;
                         }
@@ -603,12 +604,13 @@ fn the_history_read_and_the_on_hold_test_answer_as_before() {
     ));
     let used = &histories(t0, &spells)[1].1;
     let later = t0 + Duration::from_secs(15);
-    assert!(history_read(used, Some(&spells), USE, ENTRY, later, later, 25.0).is_some());
+    assert!(history_read(used, Some(&spells), USE, ENTRY, None, later, later, 25.0).is_some());
     assert!(history_read(
         used,
         Some(&spells),
         USE,
         ENTRY,
+        None,
         t0 + Duration::from_secs(90),
         later,
         100.0

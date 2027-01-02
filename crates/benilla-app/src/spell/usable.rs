@@ -887,12 +887,12 @@ pub(crate) fn item_on_hold(
     entry: u32,
     use_spell: &ItemUseSpell,
 ) -> bool {
-    let category = match use_spell.category {
-        0 => catalog
+    let category = crate::spell::cooldowns::category_or(
+        use_spell.category,
+        catalog
             .and_then(|c| c.get(use_spell.spell_id))
             .map_or(0, |d| d.category),
-        c => c,
-    };
+    );
     cooldowns.has_on_hold_record(use_spell.spell_id, entry, category)
 }
 

@@ -2259,7 +2259,9 @@ fn send_spell_cast(
         CastCommit::Item { entry, .. } => entry,
         CastCommit::Spell | CastCommit::Pet { .. } => 0,
     };
-    if cooldowns.not_ready(spell_id, queried_item, def, now) {
+    let queried_template = items.template_cached(queried_item);
+    let queried = cooldowns.item_info(spell_id, queried_item, queried_template, def, now);
+    if queried.remaining_ms > 0 {
         debug!("ui_action: cast {spell_id} refused locally — not ready (the validator's rung 1)");
         attempt.refuse(
             &mut *press,
@@ -7077,6 +7079,44 @@ mod tests {
             "the item-keyed record never not-readies a bare spell press"
         );
         assert!(crate::frames::action::take_refusals(&mut world).is_empty());
+    }
+
+    /// `0x739702`-`0x739721`: the press on an item reads the item's category off its template.
+    #[test]
+    fn an_item_press_is_refused_by_another_items_shared_category() {
+        let (mut world, rx) = world();
+        plain_rows(&mut world, &[HEARTHSTONE]);
+        let mut template = crate::items::test_template("Shares");
+        template.spells = vec![benilla_protocol::messages::ItemSpellEntry {
+            index: 0,
+            spell_id: HEARTHSTONE,
+            trigger: 0,
+            charges: 0,
+            cooldown_ms: 0,
+            category: 1141,
+            category_cooldown_ms: 20_000,
+        }];
+        world
+            .resource_mut::<Items>()
+            .insert_template(6948, Some(template));
+        let other = benilla_protocol::messages::ItemUseSpell {
+            spell_id: MOUNT,
+            cooldown_ms: 0,
+            category: 1141,
+            category_cooldown_ms: 20_000,
+        };
+        world.resource_mut::<crate::spell::Cooldowns>().start_item(
+            46086,
+            &other,
+            None,
+            Instant::now(),
+        );
+        send(&mut world, HEARTHSTONE, HEARTH_COMMIT);
+        assert!(rx.try_recv().is_err(), "refused before the send");
+        assert_eq!(
+            crate::frames::action::take_refusals(&mut world),
+            vec![CastFail::local(HEARTHSTONE, 0x28)]
+        );
     }
 
     /// The cast send: two opcodes, one targets block; a key's lock rides it as

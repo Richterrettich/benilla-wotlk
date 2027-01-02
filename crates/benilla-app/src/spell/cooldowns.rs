@@ -20,7 +20,7 @@ use bevy::prelude::*;
 
 use super::{SpellModifiers, OP_GCD};
 use benilla_formats::SpellDisplay;
-use benilla_protocol::messages::ItemUseSpell;
+use benilla_protocol::messages::{ItemInfo, ItemUseSpell};
 
 /// `SMSG_SPELL_COOLDOWN` flag bit 0: each entry also starts its spell's GCD (`0x806f8c`).
 pub(crate) const WIRE_INCLUDE_GCD: u8 = 0x1;
@@ -171,6 +171,15 @@ fn go_gcd(
     }
     let ms = held_gcd(mods.apply(spell, OP_GCD, ms));
     (spell.start_recovery_category, ms as u32)
+}
+
+/// An item's category where it is above 0, else the spell's (`0x807a16`-`0x807a7c`, `0x80fabc`-`0x80fac9`).
+pub(crate) fn category_or(item: u32, spell: u32) -> u32 {
+    if item as i32 > 0 {
+        item
+    } else {
+        spell
+    }
 }
 
 /// One timer; a zero duration is untracked.
@@ -452,6 +461,7 @@ impl Cooldowns {
         } else {
             spell.map_or(0, |s| s.category_recovery_ms)
         };
+        let category = category_or(use_spell.category, spell.map_or(0, |s| s.category));
         let stored = self.add(
             now,
             use_spell.spell_id,
@@ -460,9 +470,9 @@ impl Cooldowns {
                 start: now,
                 duration: Duration::from_millis(u64::from(recovery_ms)),
             },
-            use_spell.category,
+            category,
             // Resolved through the spell only when the categories agree; no item carries 351.
-            spell.is_some_and(|s| s.category == use_spell.category && s.category_wildcard),
+            spell.is_some_and(|s| s.category == category && s.category_wildcard),
             Timer {
                 start: now,
                 duration: Duration::from_millis(u64::from(category_ms)),
@@ -892,6 +902,17 @@ impl Cooldowns {
         self.info(spell_id, item_entry, spell, now).remaining_ms > 0
     }
 
+    /// [`Self::item_info`] with no item template: a spell's read (`0x809000`).
+    pub(crate) fn info(
+        &self,
+        spell_id: u32,
+        item_entry: u32,
+        spell: Option<&SpellDisplay>,
+        now: Instant,
+    ) -> CooldownInfo {
+        self.item_info(spell_id, item_entry, None, spell, now)
+    }
+
     /// The cooldown query (`0x807980`): the longest remainder over every record's three legs.
     ///
     /// - `spell` is the queried id's `Spell.dbc` row; with none (spell 0 included) the read is
@@ -899,13 +920,16 @@ impl Cooldowns {
     ///   id nor a GCD of category 0 shows.
     /// - `Effect[0]` of ATTACK or TRADE_SKILL always reads cold.
     /// - Spell leg: id and item match; a parked record reads its full duration, disabled.
-    /// - Category leg: equal category, or any query for a wildcard row; parked likewise.
+    /// - Category leg: equal category, or any query for a wildcard row; parked likewise. The
+    ///   query's category is the spell's, replaced by that of each block of `template` naming the
+    ///   spell with one above 0; `None`, an uncached template too, leaves the spell's.
     /// - GCD leg: the node's GCD category equals the query's `startRecoveryCategory` and the node's
     ///   time is nonzero; it ignores on-hold.
-    pub(crate) fn info(
+    pub(crate) fn item_info(
         &self,
         spell_id: u32,
         item_entry: u32,
+        template: Option<&ItemInfo>,
         spell: Option<&SpellDisplay>,
         now: Instant,
     ) -> CooldownInfo {
@@ -918,7 +942,11 @@ impl Cooldowns {
         let Some(spell) = spell.filter(|s| !s.cooldown_query_excluded()) else {
             return best;
         };
-        let category = spell.category;
+        let category = template
+            .into_iter()
+            .flat_map(|t| &t.spells)
+            .filter(|s| s.spell_id == spell_id)
+            .fold(spell.category, |c, s| category_or(s.category, c));
         let start_recovery_category = spell.start_recovery_category;
         let mut consider = |timer: &Timer, remaining: Duration, enabled: bool| {
             let remaining_ms = remaining.as_millis().min(u128::from(u32::MAX)) as u32;
@@ -1482,6 +1510,76 @@ mod tests {
             0,
             "no category timer reaches a sibling"
         );
+    }
+
+    /// A template whose block of `spell_id` carries `category`.
+    fn item_of(spell_id: u32, category: u32) -> ItemInfo {
+        let mut t = crate::items::test_template("Trinket");
+        t.spells = vec![benilla_protocol::messages::ItemSpellEntry {
+            index: 0,
+            spell_id,
+            trigger: 0,
+            charges: 0,
+            cooldown_ms: 120_000,
+            category,
+            category_cooldown_ms: 20_000,
+        }];
+        t
+    }
+
+    fn trinket_use(spell_id: u32, cooldown_ms: i32, category: u32) -> ItemUseSpell {
+        ItemUseSpell {
+            spell_id,
+            cooldown_ms,
+            category,
+            category_cooldown_ms: 20_000,
+        }
+    }
+
+    /// `0x807a16`-`0x807a7c`: the query's category is the item's for the asked spell.
+    #[test]
+    fn a_used_items_category_holds_another_item_of_it() {
+        let t0 = Instant::now();
+        let plain = spell(0, 0, 0, (0, 0), 0);
+        let mut cds = Cooldowns::default();
+        cds.start_item(46086, &trinket_use(64524, 120_000, 1141), Some(&plain), t0);
+
+        let other = item_of(67695, 1141);
+        let read = cds.item_info(67695, 47734, Some(&other), Some(&plain), t0);
+        assert_eq!((read.duration_ms, read.remaining_ms), (20_000, 20_000));
+        assert_eq!(cds.info(999, 0, Some(&plain), t0).remaining_ms, 0);
+        // An uncached template leaves the spell's category.
+        let uncached = cds.item_info(67695, 47734, None, Some(&plain), t0);
+        assert_eq!(uncached.remaining_ms, 0);
+        // Only the block naming the asked spell counts.
+        let unrelated = item_of(1, 1141);
+        let read = cds.item_info(67695, 47734, Some(&unrelated), Some(&plain), t0);
+        assert_eq!(read.remaining_ms, 0);
+    }
+
+    /// A category cooldown alone shows on the item that was used.
+    #[test]
+    fn an_items_category_cooldown_shows_on_itself() {
+        let t0 = Instant::now();
+        let plain = spell(0, 0, 0, (0, 0), 0);
+        let mut cds = Cooldowns::default();
+        cds.start_item(46086, &trinket_use(64524, 0, 1141), Some(&plain), t0);
+        let own = item_of(64524, 1141);
+        let read = cds.item_info(64524, 46086, Some(&own), Some(&plain), t0);
+        assert_eq!(read.duration_ms, 20_000);
+    }
+
+    /// `0x80fabc`-`0x80fac9`: an item category of 0 or less stores the spell's.
+    #[test]
+    fn an_item_with_no_category_stores_under_the_spells() {
+        let t0 = Instant::now();
+        let used = spell(1141, 0, 0, (0, 0), 0);
+        for category in [0, u32::MAX] {
+            let mut cds = Cooldowns::default();
+            cds.start_item(50339, &trinket_use(71, 0, category), Some(&used), t0);
+            let read = cds.info(72, 0, Some(&used), t0);
+            assert_eq!(read.duration_ms, 20_000, "{category}");
+        }
     }
 
     /// The reference matches the spell and item pair; only the item gate passes an entry.

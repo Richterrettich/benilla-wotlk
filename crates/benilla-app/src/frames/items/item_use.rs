@@ -88,18 +88,25 @@ impl<'a> EntryUse<'a> {
 
 /// The history read of `spell` as item `entry` uses it (`0x807980`), at `now`, as the UI's
 /// `(start_ms, duration_ms, enabled)` on the caller's frame clock (`anchor`, `ui_now`); `None`
-/// cold. Each reader passes its own clock.
+/// cold. Each reader passes its own clock, and the entry's cached template for its category.
 pub(crate) fn history_read(
     cooldowns: &crate::spell::Cooldowns,
     catalog: Option<&benilla_formats::SpellCatalog>,
     spell: u32,
     entry: u32,
+    template: Option<&ItemInfo>,
     now: std::time::Instant,
     anchor: std::time::Instant,
     ui_now: f64,
 ) -> Option<(i64, u32, bool)> {
     cooldowns
-        .info(spell, entry, catalog.and_then(|c| c.get(spell)), now)
+        .item_info(
+            spell,
+            entry,
+            template,
+            catalog.and_then(|c| c.get(spell)),
+            now,
+        )
         .ui_triple(anchor, ui_now)
 }
 

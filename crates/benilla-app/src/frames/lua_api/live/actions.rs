@@ -375,6 +375,9 @@ impl<'w, 's> LiveView<'w, 's> {
                 self.spells.as_deref().map(|s| &s.catalog),
                 spell,
                 r.item,
+                self.containers
+                    .as_ref()
+                    .and_then(|c| c.item_reads().1.template_cached(r.item)),
                 now,
                 anchor,
                 ui_now,

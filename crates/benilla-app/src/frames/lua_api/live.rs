@@ -2592,6 +2592,9 @@ impl LiveState for LiveView<'_, '_> {
             self.spells.as_deref().map(|s| &s.catalog),
             spell_id,
             item_id,
+            self.containers
+                .as_ref()
+                .and_then(|c| c.item_reads().1.template_cached(item_id)),
             std::time::Instant::now(),
             anchor,
             ui_now,
@@ -2639,6 +2642,7 @@ impl LiveState for LiveView<'_, '_> {
                 self.spells.as_deref().map(|s| &s.catalog),
                 spell,
                 entry,
+                template,
                 std::time::Instant::now(),
                 anchor,
                 ui_now,
