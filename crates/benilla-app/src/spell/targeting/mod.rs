@@ -1741,6 +1741,7 @@ mod tests {
                 Some(&def),
                 &CastCandidates {
                     selection: Some(guid),
+                    locked_target: Some(guid),
                     caster: Some(ME),
                     hands: None,
                 },
@@ -1979,6 +1980,7 @@ mod tests {
                             Some(&def),
                             &CastCandidates {
                                 selection: Some(guid),
+                                locked_target: Some(guid),
                                 caster: Some(ME),
                                 hands: None,
                             },

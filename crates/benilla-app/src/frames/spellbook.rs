@@ -478,7 +478,10 @@ pub(crate) fn cast_spell(
         "ui_spellbook: cast {spell_id} at {at:?} (selection {:?})",
         targeting.selected().1
     );
-    let aim = targeting.aim(tokens, &at, crate::frames::unit::VmUnits::of(vm));
+    // A refused token casts nothing (`0x540383`, `0x53e0d3`).
+    let Some(aim) = targeting.aim(tokens, &at, crate::frames::unit::VmUnits::of(vm)) else {
+        return false;
+    };
     ladder.send_spell(spell_id, &targeting.context_at(aim), aim.passed());
     false
 }

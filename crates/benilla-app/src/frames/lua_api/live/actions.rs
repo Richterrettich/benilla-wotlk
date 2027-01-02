@@ -1,7 +1,8 @@
 //! The bar's per-slot verbs read at the call: the slot resolves to its item (`0x5a8070`), else its
 //! spell and whether the pet casts it (`0x5a8c30`), then each verb asks what 12340's asks. A macro
 //! resolves through the item or the spell it is bound to, a pet-book spell cast by the pet
-//! (`0x5a8a3d`); its own target is not built, so a spell macro's slot reads at the locked target.
+//! (`0x5a8a3d`), and carries the target guid its option groups named (`[rec+0x578]`): the usable
+//! walk and the range test read the macro's unit when it has one, else the locked target.
 
 use benilla_protocol::messages::{
     PetActionEntry, ACTION_KIND_ITEM, ACTION_KIND_MACRO, ACTION_KIND_SPELL,
@@ -26,6 +27,8 @@ pub(super) struct Resolved {
     spell: u32,
     /// The pet casts the spell.
     pet: bool,
+    /// A macro slot's stored target guid (`[rec+0x578]`), 0 for none or another slot.
+    macro_target: u64,
     /// A pet action slot's word, for the current test's mode and command arms.
     pet_word: Option<PetActionEntry>,
 }
@@ -155,6 +158,7 @@ impl<'w, 's> LiveView<'w, 's> {
             }
             ACTION_KIND_MACRO => {
                 use benilla_ui::frames::macros::run::BoundSpell;
+                out.macro_target = self.bound.as_deref().map_or(0, |b| b.target(button.action));
                 match self.bound.as_deref().and_then(|b| b.0.get(&button.action)) {
                     Some(BoundSpell::Spell(s)) => out.spell = *s,
                     // The macro's own pet flag, with no record test (`0x5a8a3d`).
@@ -299,9 +303,9 @@ impl<'w, 's> LiveView<'w, 's> {
         r.spell != 0 && !r.pet && self.answers(|a| a.is_auto_repeat_spell(r.spell)) == Some(true)
     }
 
-    /// `IsActionInRange` (`0x5a94c0`): a spell with a record, tested from its caster at `target`,
-    /// the locked target for 0 (`0x809610`).
+    /// `IsActionInRange` (`0x5a94c0`): at `target`, a macro's stored target when none named (`0x5a9521`-`0x5a954d`), 0 the locked target (`0x809620`).
     pub(super) fn slot_in_range(&self, r: Resolved, target: u64) -> Option<bool> {
+        let target = if target != 0 { target } else { r.macro_target };
         let target = if target == 0 {
             self.selection.as_deref().and_then(|s| s.guid)?
         } else {
@@ -618,29 +622,43 @@ impl<'w, 's> LiveView<'w, 's> {
         Some((changed, resolved, vm))
     }
 
-    /// A macro verb's table change, parsed and resolved at the call.
+    /// A macro verb's table change: a body set parses, a delete shifts the VM's copy; the resolve follows (`0x5660c7`).
     pub(super) fn change_macros(
         &mut self,
         macros: &benilla_ui::script::MacroState,
         change: benilla_ui::script::MacroChange,
     ) -> Option<std::collections::HashMap<u32, benilla_ui::script::MacroBinding>> {
-        self.with_macros(|table, book, pet, held, bound| {
-            crate::frames::macros::apply_change(table, macros, book, pet, held, bound, change);
-            true
-        })
+        let shifted = matches!(change, benilla_ui::script::MacroChange::Deleted(_));
+        self.with_macros(|table, _book, _pet, _held, bound| {
+            crate::frames::macros::apply_change(table, macros, bound, change);
+        })?;
+        if !shifted {
+            return None;
+        }
+        Some(crate::frames::macros::vm_bindings(
+            &self.bound.as_deref()?.0,
+        ))
     }
 
-    /// Macro `index` resolved with `answer`, the VM's copy back when its binding moved.
+    /// The leading `[...]` lines of macro `index`'s parse (`0x565114`).
+    pub(super) fn option_lines(&self, index: u32) -> Option<Vec<String>> {
+        self.bound.as_deref()?.option_lines(index)
+    }
+
+    /// Macro `index` resolved with the VM's option `pick` and `answer` (`0x5650c0`).
     pub(super) fn find_macro(
         &mut self,
         index: u32,
+        pick: &benilla_ui::script::MacroPick,
         answer: Option<&str>,
-    ) -> Option<std::collections::HashMap<u32, benilla_ui::script::MacroBinding>> {
-        self.with_macros(|_, book, pet, held, bound| bound.find(index, answer, book, pet, held))
+    ) -> Option<benilla_ui::script::MacroResolve> {
+        self.with_macros(|_table, book, pet, held, bound| {
+            crate::frames::macros::resolve_lua(bound, index, pick, answer, book, pet, held)
+        })
     }
 
-    /// `f` over the macro records and what their resolve reads, the VM's copy back if `f` says.
-    fn with_macros(
+    /// `f` over the macro records and what their resolve reads.
+    fn with_macros<R>(
         &mut self,
         f: impl FnOnce(
             &crate::frames::chat::commands::SlashCommands,
@@ -648,8 +666,8 @@ impl<'w, 's> LiveView<'w, 's> {
             Option<&benilla_ui::script::PetBookState>,
             Option<&crate::frames::macros::Held>,
             &mut crate::frames::macros::MacroBoundSpells,
-        ) -> bool,
-    ) -> Option<std::collections::HashMap<u32, benilla_ui::script::MacroBinding>> {
+        ) -> R,
+    ) -> Option<R> {
         let pet = self
             .pet_bar
             .as_deref()
@@ -667,8 +685,13 @@ impl<'w, 's> LiveView<'w, 's> {
                 props: c.props(),
             })
         });
-        f(table, &book.live.book, pet.as_ref(), held.as_ref(), bound)
-            .then(|| crate::frames::macros::vm_bindings(&bound.0))
+        Some(f(
+            table,
+            &book.live.book,
+            pet.as_ref(),
+            held.as_ref(),
+            bound,
+        ))
     }
 
     /// Whether macro `index` is dynamic and on no bar slot, so no frame resolves it.

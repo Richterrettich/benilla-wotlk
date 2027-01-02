@@ -1008,6 +1008,7 @@ impl CastLadder<'_, '_> {
         }
         let candidates = cast_target::CastCandidates {
             selection: ctx.selection_guid,
+            locked_target: ctx.locked_guid,
             caster: ctx.self_guid,
             hands: None,
         };
@@ -2184,6 +2185,7 @@ fn send_spell_cast(
     };
     let candidates = cast_target::CastCandidates {
         selection: ctx.selection_guid,
+        locked_target: ctx.locked_guid,
         caster: ctx.self_guid,
         // Read live at the press: the two hand slots' streamed items plus slot 15's raw guid.
         hands: cast_target::equipped_hands(ctx.rel.self_store, objects, items, item_dbc),
@@ -3116,7 +3118,7 @@ pub(crate) fn run_ladder_rest(
             ladder.send_pet_from(rest.spell_id, &ctx, caster, from);
         }
         commit => {
-            let ctx = targeting.context_at(cast_target::Aim::Unit(rest.candidate));
+            let ctx = targeting.context_at(cast_target::Aim::Unit(rest.candidate.unwrap_or(0)));
             ladder.send_bound(
                 rest.spell_id,
                 &ctx,
@@ -4220,6 +4222,7 @@ mod tests {
     fn ctx() -> cast_target::CastContext<'static> {
         cast_target::CastContext {
             selection_guid: None,
+            locked_guid: None,
             self_guid: Some(0x0000_0000_0000_0007),
             auto_self_cast: false,
             rel: cast_target::TargetRelations {

@@ -1584,19 +1584,18 @@ pub trait LiveState {
         None
     }
 
-    /// The `/castsequence` argument macro `index`'s resolve hands `QueryCastSequence` (`0x564900`),
-    /// the inner `None` for a macro without one; `None` without a view.
-    fn macro_sequence(&self, _index: u32) -> Option<Option<String>> {
+    /// Macro `index`'s leading `[...]` lines in order, up to the first read as it stands (`0x565114`); `None` without a view or a parse.
+    fn macro_option_lines(&self, _index: u32) -> Option<Vec<String>> {
         None
     }
 
-    /// Macro `index` resolved (`0x5650c0`) with `QueryCastSequence`'s `answer`: every binding by
-    /// index when its own moved, `None` otherwise.
+    /// Macro `index` resolved (`0x5650c0`) with the option scan's `pick` and `QueryCastSequence`'s `answer`: whether its binding moved, or the sequence text to answer first (`0x56522c`).
     fn macro_find(
         &mut self,
         _index: u32,
+        _pick: &super::MacroPick,
         _answer: Option<&str>,
-    ) -> Option<std::collections::HashMap<u32, super::MacroBinding>> {
+    ) -> Option<super::MacroResolve> {
         None
     }
 
